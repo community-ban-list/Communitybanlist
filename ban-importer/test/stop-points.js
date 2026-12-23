@@ -938,7 +938,8 @@ const exportBanModel = (rows) => ({
 }
 
 // The same goes for a ban being deleted on BattleMetrics: its export ban is still removed, and the
-// next export ban is not started.
+// next export ban is not started. Creations and deletions take turns (see export-bans.js), so the
+// deletion is sent second.
 {
   const events = [];
   const rows = exportBans(
@@ -955,8 +956,6 @@ const exportBanModel = (rows) => ({
   assert.deepStrictEqual(events, [
     'create 1 on BattleMetrics',
     'save 1',
-    'create 2 on BattleMetrics',
-    'save 2',
     'delete 3 on BattleMetrics',
     'destroy 3'
   ]);
@@ -965,7 +964,8 @@ const exportBanModel = (rows) => ({
 // What the export did before it stopped is counted, in all and on BattleMetrics and remote lists
 // apart, as the run's record keeps it: the export ban whose BattleMetrics request was under way,
 // but not the one after it. The remote list deletes one more ban than the BattleMetrics list, so
-// counts that mixed up the two types would not match.
+// counts that mixed up the two types would not match. The rows are in the order they are sent, a
+// deletion first as one was read first, and then creations and deletions in turns.
 {
   const events = [];
   const [create, , remove] = exportBans(events, (id) => {
@@ -985,10 +985,10 @@ const exportBanModel = (rows) => ({
     }
   });
   const rows = [
-    create,
     remote(4, 'TO_BE_DELETED'),
-    remote(5, 'TO_BE_CREATED'),
+    create,
     remote(7, 'TO_BE_DELETED'),
+    remote(5, 'TO_BE_CREATED'),
     remove,
     remote(6, 'TO_BE_CREATED')
   ];
@@ -998,11 +998,11 @@ const exportBanModel = (rows) => ({
   const error = await ended(core.exports.exportExportBans(counts), 'the export');
   assert.strictEqual(error.name, 'RunStopped');
   assert.deepStrictEqual(events, [
+    'destroy 4',
     'create 1 on BattleMetrics',
     'save 1',
-    'destroy 4',
-    'save 5',
     'destroy 7',
+    'save 5',
     'delete 3 on BattleMetrics',
     'destroy 3'
   ]);
@@ -1027,7 +1027,7 @@ for (const lock of [lostLock, null]) {
   assert.deepStrictEqual(events, []);
 }
 
-// With the lock, every export ban is pushed.
+// With the lock, every export ban is pushed, creations and deletions in turns.
 {
   const pushed = [];
   const core = await loadCore({ ExportBan: exportBanModel(exportBans(pushed)) });
@@ -1036,10 +1036,10 @@ for (const lock of [lostLock, null]) {
   assert.deepStrictEqual(pushed, [
     'create 1 on BattleMetrics',
     'save 1',
-    'create 2 on BattleMetrics',
-    'save 2',
     'delete 3 on BattleMetrics',
-    'destroy 3'
+    'destroy 3',
+    'create 2 on BattleMetrics',
+    'save 2'
   ]);
 }
 
