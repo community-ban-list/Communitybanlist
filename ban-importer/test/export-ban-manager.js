@@ -13,7 +13,8 @@ const Op = {
   notIn: Symbol('notIn'),
   not: Symbol('not'),
   ne: Symbol('ne'),
-  or: Symbol('or')
+  or: Symbol('or'),
+  is: Symbol('is')
 };
 // When the export bans were last changed, before the run.
 const earlier = Date.UTC(2026, 9, 15, 12);
@@ -35,6 +36,9 @@ let qualifies = {};
 let afterRead = () => {};
 // The players of the batch being updated.
 let batch = [];
+// When each player's export bans were last recalculated after being queued (lastRefreshedExport):
+// null while they are queued, 'earlier' or 'now'.
+const refreshed = new Map();
 let listTypeReads = 0;
 
 // Write a where clause out as Sequelize writes it for MySQL.
@@ -45,6 +49,7 @@ function sql(column, condition) {
     const value = condition[op];
     if (op === Op.in) return `${column} IN (${value.join(' ')})`;
     if (op === Op.not && value === null) return `${column} IS NOT NULL`;
+    if (op === Op.is && value === null) return `${column} IS NULL`;
     if (op === Op.ne) return `${column} != '${value}'`;
     if (op === Op.or) return `(${value.map((item) => sql(column, item)).join(' OR ')})`;
     throw new Error(`Unexpected condition on ${column}`);
@@ -66,6 +71,7 @@ function test(value, condition) {
     const operand = condition[op];
     if (op === Op.in) return operand.includes(value);
     if (op === Op.not && operand === null) return value !== null;
+    if (op === Op.is && operand === null) return value === null;
     if (op === Op.ne) return value !== null && value !== operand;
     if (op === Op.or) return operand.some((item) => test(value, item));
     throw new Error('Unexpected condition');
@@ -193,10 +199,23 @@ const dependencies = {
         assert.deepStrictEqual(copy(options), { attributes: ['id'] });
         return players.map((id) => ({ id }));
       },
-      async update(values, { where: conditions }) {
+      // The batch's queued players are stamped as recalculated, and only those.
+      async update(values, { where: conditions, ...rest }) {
+        assert.deepStrictEqual(rest, {});
         assert.deepStrictEqual(Object.keys(values), ['lastRefreshedExport']);
+        // The stamp is the current time: writing NULL, say, would leave the players queued.
+        assert.strictEqual(typeof values.lastRefreshedExport, 'number');
+        assert.ok(Math.abs(Date.now() - values.lastRefreshedExport) < 60 * 1000);
         assert.deepStrictEqual(copy(conditions.id[Op.in]), copy(batch));
-        events.push(`STAMP ${batch.join(' ')}`);
+        assert.strictEqual(
+          where(conditions),
+          `id IN (${batch.join(' ')}) AND lastRefreshedExport IS NULL`
+        );
+        const stamped = batch.filter((id) =>
+          matches({ id, lastRefreshedExport: refreshed.get(id) }, conditions)
+        );
+        for (const id of stamped) refreshed.set(id, 'now');
+        events.push(`STAMP ${stamped.join(' ') || '(none)'}`);
       }
     }
   },
@@ -251,13 +270,23 @@ async function load(env) {
 const ExportBanManager = await load({});
 
 // Set up the tables for a run. Each export ban is [list, status, battlemetricsID], of the player it
-// is listed under.
-function setUp({ types, steamUsers, exportBans, qualifying, onRead = () => {} }) {
+// is listed under. The players are queued for a recalculation of their export bans, but for those
+// in recalculated, whose last one was earlier.
+function setUp({
+  types,
+  steamUsers,
+  exportBans,
+  qualifying,
+  onRead = () => {},
+  recalculated = []
+}) {
   table.clear();
   events.length = 0;
   listTypeReads = 0;
   listTypes = types;
   players = steamUsers;
+  refreshed.clear();
+  for (const id of steamUsers) refreshed.set(id, recalculated.includes(id) ? 'earlier' : null);
   qualifies = qualifying;
   afterRead = onRead;
   for (const [steamUser, rows] of Object.entries(exportBans))
@@ -693,6 +722,47 @@ assert.strictEqual(table.size, 7505);
   excluded = [];
 }
 
+// Every player's export bans are recalculated each run, but only the players queued for it are
+// stamped as recalculated: here A and C. B, whose last recalculation was earlier, is not stamped,
+// as rewriting every player's row each run made most of the database's writes to disk, though its
+// export ban is still queued for deletion, as it no longer qualifies. A batch with none queued
+// stamps none.
+setUp({
+  types: { 10: 'remote' },
+  steamUsers: ['A', 'B', 'C', 'D'],
+  qualifying: { A: [10] },
+  exportBans: { B: [[10, 'CREATED', null]] },
+  recalculated: ['B', 'D']
+});
+await InSmallBatches.updateExportBans();
+assert.deepStrictEqual(
+  events.filter((event) => /^(GENERATE|STAMP)/.test(event)),
+  ['GENERATE for A B', 'STAMP A', 'GENERATE for C D', 'STAMP C']
+);
+assert.deepStrictEqual(Object.fromEntries(refreshed), {
+  A: 'now',
+  B: 'earlier',
+  C: 'now',
+  D: 'earlier'
+});
+assert.deepStrictEqual(['A,10', 'B,10'].map(state), [
+  ['TO_BE_CREATED', null, 'now'],
+  ['TO_BE_DELETED', null, 'now']
+]);
+setUp({
+  types: { 10: 'remote' },
+  steamUsers: ['A', 'B'],
+  qualifying: {},
+  exportBans: {},
+  recalculated: ['A', 'B']
+});
+await InSmallBatches.updateExportBans();
+assert.deepStrictEqual(
+  events.filter((event) => /^(GENERATE|STAMP)/.test(event)),
+  ['GENERATE for A B', 'STAMP (none)']
+);
+assert.deepStrictEqual(Object.fromEntries(refreshed), { A: 'earlier', B: 'earlier' });
+
 console.log(
-  'Export ban manager checks passed: one read a batch, every transition by ID with its conditions, no writes when nothing changes, and paused lists read once a run and left out of every batch.'
+  'Export ban manager checks passed: one read a batch, every transition by ID with its conditions, no writes when nothing changes, paused lists read once a run and left out of every batch, and only queued players stamped as recalculated.'
 );

@@ -437,6 +437,52 @@ async function check(leaveOutPaused) {
   );
 }
 
+// How MySQL runs the importer's statement, which membershipForPlayers sends, caught on its way to
+// MySQL. The checks above check its rows; this checks that MySQL reads the configs once and joins
+// them in a hash table, as its hints ask (see CONFIG_JOIN_HINTS in export-membership.js), rather
+// than looking them up for each ban and list, also with the server's block_nested_loop switch off.
+// The switch is set for the session of one connection, which the transaction holds, and set back
+// to the server's default before it is given back.
+async function checkPlan() {
+  const query = sequelize.query;
+  let caught = null;
+  sequelize.query = function (sql, options) {
+    caught ??= { sql, options };
+    return query.call(this, sql, options);
+  };
+  try {
+    await membershipForPlayers(steamUsers, { transaction: null, excludedBanLists: [PAUSED] });
+  } finally {
+    sequelize.query = query;
+  }
+  await sequelize.transaction(async (transaction) => {
+    try {
+      for (const nestedLoops of ['on', 'off']) {
+        await sequelize.query(`SET SESSION optimizer_switch = 'block_nested_loop=${nestedLoops}'`, {
+          transaction
+        });
+        const [{ EXPLAIN: plan }] = await sequelize.query(`EXPLAIN FORMAT=TREE ${caught.sql}`, {
+          type: QueryTypes.SELECT,
+          transaction,
+          replacements: caught.options.replacements
+        });
+        const how = `with block_nested_loop=${nestedLoops}:\n${plan}`;
+        assert.match(
+          plan,
+          /hash join \(EBLC\.banList = B\.banList\), \(EBLC\.exportBanList = EBL\.id\)/,
+          how
+        );
+        assert.match(plan, /Table scan on EBLC/, how);
+        assert.doesNotMatch(plan, /lookup on EBLC/, how);
+      }
+    } finally {
+      await sequelize.query("SET SESSION optimizer_switch = 'block_nested_loop=default'", {
+        transaction
+      });
+    }
+  });
+}
+
 // The comparison script, on the same rows, which must find that every list agrees.
 const compare = () =>
   spawnSync(
@@ -481,6 +527,7 @@ try {
     }
     assert.ok(attempt < 2, 'The UTC day changed during both attempts.');
   }
+  await checkPlan();
 
   // The script reads the paused ban lists itself, so with none it counts every ban, and with ban
   // list 4 paused it leaves out its bans.
@@ -512,5 +559,5 @@ try {
 }
 
 console.log(
-  'Export membership checks on MySQL passed: every statement finds the players worked out by hand on every list, with and without a paused ban list, and the comparison script finds that every list agrees.'
+  "Export membership checks on MySQL passed: every statement finds the players worked out by hand on every list, with and without a paused ban list, the importer's statement hash-joins the configs, also with block_nested_loop off, and the comparison script finds that every list agrees."
 );

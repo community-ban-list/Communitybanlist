@@ -75,8 +75,9 @@ const PIECES = {
 };
 
 // The statement the importer ran before it moved here. The move must not change what it does, so
-// apart from spacing it is the same, but for the check that a player's ID is a SteamID64, added
-// since.
+// apart from spacing it is the same, but for the check that a player's ID is a SteamID64, and the
+// hints on how MySQL joins the configs, both added since. The hints change how MySQL finds the
+// rows, not which (see export-membership-mysql.js).
 const IMPORTER_STATEMENT = `
   SELECT
     CONCAT(steamUser, ",", exportBanList) AS "id",
@@ -84,7 +85,7 @@ const IMPORTER_STATEMENT = `
     steamUser,
     exportBanList
   FROM (
-    SELECT
+    SELECT /*+ NO_INDEX(EBLC) BNL(EBLC) */
       EBL.id AS "exportBanList",
       B.steamUser AS "steamUser",
       EBL.threshold AS "threshold",
@@ -432,5 +433,5 @@ await assert.rejects(
 assert.strictEqual(queries.length, 0);
 
 console.log(
-  "Export membership checks passed: the importer's statement as it was, but for the ID check, counts built from the same pieces, with every setting and config, and paused ban lists left out of each alike."
+  "Export membership checks passed: the importer's statement as it was, but for the ID check and the join hints, counts built from the same pieces, with every setting and config, and paused ban lists left out of each alike."
 );
