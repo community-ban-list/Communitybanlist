@@ -194,7 +194,8 @@ const reported = () =>
   assert.deepStrictEqual(alerts, [removed(1)]);
 
   // The export bans are read the longest waiting first, so one BattleMetrics refused, which
-  // releasing its claim changed, goes to the back of the queue.
+  // releasing its claim changed, goes behind the others of its kind left from earlier runs (see
+  // exportOrder in core.js).
   assert.deepStrictEqual(queuedOrder, [['updatedAt', 'ASC']]);
 }
 
@@ -344,12 +345,13 @@ const reported = () =>
 }
 
 // Export bans queued since the run started go before those left from earlier runs, each group in
-// turns, so a backlog holds up none queued since, of either kind: after a pause, neither a new
-// ban's creations nor a lifted ban's deletion wait behind the deletions left, and after a list
-// counts again, a new ban's creations do not wait behind the creations left. Times are kept in
-// whole seconds, which MySQL may round up, so one changed in the second the run started counts as
-// left from an earlier run, e.g. one whose claim the run before released, as BattleMetrics refused
-// it.
+// turns, so a backlog holds up none queued in the runs after, of either kind: after a pause,
+// neither a new ban's creations nor a lifted ban's deletion wait behind the deletions left, and
+// after a list counts again, a new ban's creations do not wait behind the creations left. Times
+// are kept in whole seconds, and only one after the start, rounded up to a whole second, counts as
+// queued since. So one changed at 15:00:01, in the second after a start at 15:00:00.400, still
+// counts as left from earlier runs, as does one BattleMetrics refused in the run before, whose
+// claim was released.
 {
   const list = battlemetricsList(14);
   const at = (time) => new Date(`2026-12-23T${time}Z`);

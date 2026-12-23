@@ -64,19 +64,26 @@ function inTurns(exportBans) {
 //   looked for, and recorded, early in the run. Claiming one changed its time, which would put it
 //   behind every export ban queued since, and those could hold it up for more runs.
 // - Then those queued since the run started, by its import and recalculation of export bans, and
-//   then those left from earlier runs, each in turns (see inTurns). So a backlog left from an
-//   earlier run holds up no export ban queued since, of either kind. A ban list paused queues at
+//   then those left from earlier runs, each in turns (see inTurns). A ban list paused queues at
 //   once the deletion of every export ban its bans gave, e.g. 21,921 for a list with 2,128 bans,
 //   and one that counts again their creation, which the importer's budget of BattleMetrics
-//   requests takes hours to send. In the order they were read, every export ban queued after them,
-//   such as those of a new ban or of a ban lifted meanwhile, would wait those hours too. Now they
-//   are sent early in the run that queued them, and so are those queued with the backlog itself,
-//   in turns with it.
-// An export ban's time is kept in whole seconds, which MySQL may round up, so one changed in the
-// second the run started counts as left from an earlier run, as it may have been: e.g. one whose
-// claim the run before released, as BattleMetrics refused it, which goes behind those queued
-// since rather than coming up first again. Without startedAt, e.g. in a test, none counts as
-// queued since.
+//   requests takes hours to send. In the order they were read, every export ban queued in the runs
+//   after, such as those of a new ban or of a ban lifted meanwhile, would wait those hours too. Now
+//   they go first in the run that queued them, and in the run that queued the backlog, those of
+//   the other kind take turns with it.
+// It does not help every export ban past a backlog. One of the same kind queued in the same run
+// keeps its place among it, the longest waiting first, and so does one a run queued but did not
+// send, e.g. as BattleMetrics did not answer, which counts as left from an earlier run in the
+// next. They wait as long as they did before. As a list's export bans queued since go first, a
+// few of them refused in a row stop the list before its older ones are tried. And in the service,
+// startedAt is when the cycle began, before it waited for the run lock, so those a run by hand
+// queued in that wait count as queued since.
+// An export ban's time is kept in whole seconds, the column holding no fractions of one, so one
+// changed just before the run started can have the same time as one changed just after. Only one
+// whose time is after the start, rounded up to a whole second, counts as queued since, which no
+// time kept for a change before the start can be, whether cut or rounded to the second. That
+// leaves a margin of up to a second or so, which costs nothing: export bans are queued minutes
+// into a run, after the import. Without startedAt, e.g. in a test, none counts as queued since.
 function exportOrder(exportBans, startedAt) {
   const queuedSince = (exportBan) =>
     Number.isFinite(startedAt) &&
