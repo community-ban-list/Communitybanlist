@@ -896,9 +896,15 @@ assert.deepStrictEqual(await run({ startedAt: START + 10 * MINUTE }), {
 }
 
 // A run's check queues at most maxQueued players for a pause too. While players are left, its row
-// names the lists the players it queued are recalculated without, and that players are left, with
-// the time of the check before, so every later run checks again until none are left, though none
-// is due by time.
+// names the lists the players it queued are recalculated without, that players are left, and which
+// lists changed, with the time of the check before, so every later run checks again until none are
+// left, though none is due by time, and says that the list was paused, as the first did, not that
+// bans were removed by hand. Once none are left, the row is as any other.
+// The reason each run's line gives, after the players it names, and its first line's.
+const reason = () => lines(1).map(({ message }) => message.split(' by their bans). ')[1]);
+const checking = () => lines(2)[0].message;
+const PAUSED_2 =
+  "Ban list 2 was paused since the last check: a paused ban list's bans count for nothing.";
 reset();
 seedPaused();
 pausedRows = [{ banList: 2, resumedAt: null }];
@@ -915,10 +921,15 @@ assert.deepStrictEqual(state.get(STATE_ROW), {
   checked: 4,
   queued: 0,
   excludedBanLists: [2],
+  changedBanLists: [2],
   pending: true
 });
+assert.deepStrictEqual(reason(), [
+  `${PAUSED_2} It queues at most 1 player a run, so the recalculation after it stays short: the other 2 are left for the next runs, as the check is due again until none are left.`
+]);
 recalculate();
 statements.length = 0;
+logs.length = 0;
 assert.deepStrictEqual(await run({ startedAt: START + 20 * MINUTE, maxQueued: 1 }), {
   ran: true,
   checked: 4,
@@ -933,12 +944,88 @@ assert.deepStrictEqual(statements, [
   ['find', [2]],
   ['queue', [steamID(12)]]
 ]);
+assert.deepStrictEqual(reason(), [
+  `${PAUSED_2} It queues at most 1 player a run, so the recalculation after it stays short: the other 1 are left for the next runs, as the check is due again until none are left.`
+]);
+assert.strictEqual(
+  checking(),
+  "Checking players' reputation points against their bans, as ban list 2 was paused since the last check..."
+);
 recalculate();
+logs.length = 0;
 assert.strictEqual((await run({ startedAt: START + 30 * MINUTE, maxQueued: 1 })).queued, 1);
-assert.deepStrictEqual(state.get(STATE_ROW).pending, false);
+assert.deepStrictEqual(reason(), [PAUSED_2]);
+assert.deepStrictEqual(
+  { ...state.get(STATE_ROW), checkedAt: null },
+  {
+    startedAt: new Date(START + 30 * MINUTE).toISOString(),
+    checkedAt: null,
+    checked: 4,
+    queued: 1,
+    excludedBanLists: [2],
+    pending: false
+  }
+);
 recalculate();
 assert.ok(matching());
 assert.strictEqual((await run({ startedAt: START + 40 * MINUTE, maxQueued: 1 })).ran, false);
+
+// Another list paused before all the players of the first were settled: the players left are those
+// of either, so the run names both, and so does the next, with nothing changed since, from its row.
+reset();
+seedPaused();
+pausedRows = [{ banList: 2, resumedAt: null }];
+assert.strictEqual((await run({ startedAt: START + 10 * MINUTE, maxQueued: 1 })).queued, 1);
+recalculate();
+pausedRows = [
+  { banList: 1, resumedAt: null },
+  { banList: 2, resumedAt: null }
+];
+logs.length = 0;
+assert.deepStrictEqual(await run({ startedAt: START + 20 * MINUTE, maxQueued: 1 }), {
+  ran: true,
+  checked: 4,
+  mismatched: 4,
+  queued: 1,
+  left: 3
+});
+const PAUSED_1_AND_2 =
+  "Ban lists 1 and 2 were paused since the last check: a paused ban list's bans count for nothing.";
+assert.match(reason()[0], new RegExp(`^${PAUSED_1_AND_2} It queues `));
+assert.deepStrictEqual(state.get(STATE_ROW).excludedBanLists, [1, 2]);
+assert.deepStrictEqual(state.get(STATE_ROW).changedBanLists, [1, 2]);
+recalculate();
+logs.length = 0;
+assert.strictEqual((await run({ startedAt: START + 30 * MINUTE, maxQueued: 1 })).queued, 1);
+assert.match(reason()[0], new RegExp(`^${PAUSED_1_AND_2} It queues `));
+assert.strictEqual(
+  checking(),
+  "Checking players' reputation points against their bans, as ban lists 1 and 2 were paused since the last check..."
+);
+
+// A row that the version before this one saved while players were left does not say which lists
+// changed: the run cannot name them, but still says the paused lists changed, not that bans were
+// removed by hand.
+reset();
+seedPaused();
+pausedRows = [{ banList: 2, resumedAt: null }];
+state.set(STATE_ROW, { ...state.get(STATE_ROW), excludedBanLists: [2], pending: true });
+assert.deepStrictEqual(await run({ startedAt: START + 10 * MINUTE }), {
+  ran: true,
+  checked: 4,
+  mismatched: 3,
+  queued: 3,
+  left: 0
+});
+assert.deepStrictEqual(reason(), [
+  "The paused ban lists changed since the last check, and these players were left for this run: a paused ban list's bans count for nothing."
+]);
+assert.strictEqual(
+  checking(),
+  "Checking players' reputation points against their bans, as players found since the paused ban lists changed are left..."
+);
+assert.strictEqual(state.get(STATE_ROW).pending, false);
+assert.ok(!('changedBanLists' in state.get(STATE_ROW)));
 
 // A list resumed before all its players were settled. The players already recalculated without its
 // bans are found again, as the row still names it, and nobody else is touched: without the row,
@@ -951,6 +1038,7 @@ recalculate();
 assert.strictEqual(players.get(steamID(11)).reputationPoints, 3);
 pausedRows = [];
 statements.length = 0;
+logs.length = 0;
 assert.deepStrictEqual(await run({ startedAt: START + 20 * MINUTE, maxQueued: 1 }), {
   ran: true,
   checked: 4,
@@ -964,6 +1052,9 @@ assert.deepStrictEqual(statements, [
   ['find'],
   ['queue', [steamID(11)]],
   ['save state', STATE_ROW]
+]);
+assert.deepStrictEqual(reason(), [
+  "Ban list 2 is no longer paused since the last check: a paused ban list's bans count for nothing."
 ]);
 assert.deepStrictEqual(state.get(STATE_ROW).excludedBanLists, []);
 recalculate();

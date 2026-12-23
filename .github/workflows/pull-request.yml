@@ -128,9 +128,13 @@ jobs:
 
       # With no database the test would skip itself and pass, as it does in the Test job.
       # TEST_DATABASE_REQUIRED makes it fail instead, so this job can't pass without the checks.
+      # MySQL 8 makes the user with caching_sha2_password, whose first sign-in over a connection
+      # without TLS needs the server's public key, which mysql2 3.27 and later no longer fetch
+      # unless allowPublicKeyRetrieval is set. Sequelize passes the URI's query to mysql2. Fetching
+      # the key is safe here, as the connection never leaves the runner.
       - name: Run the export membership statements on MySQL
         env:
-          TEST_DATABASE_URI: mysql://cbl_test:cbl_test@127.0.0.1:3306/cbl_test
+          TEST_DATABASE_URI: mysql://cbl_test:cbl_test@127.0.0.1:3306/cbl_test?allowPublicKeyRetrieval=true
           TEST_DATABASE_REQUIRED: '1'
         run: node --experimental-vm-modules scbl-lib/test/export-membership-mysql.js
 

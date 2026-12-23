@@ -230,6 +230,7 @@ assert.deepStrictEqual(errorLines(), [
 
 // Once 3 of a list's requests in a row have failed, creations or deletions, its other export bans
 // wait for the next run, as BattleMetrics would most likely refuse them too. Other lists carry on.
+// Creations and deletions take turns (see export-bans.js), so these are sent as they are listed.
 const invalid = 'BattleMetrics POST bans failed: HTTP 422 (Invalid ban list)';
 const deleteFailed = 'BattleMetrics DELETE bans/42 failed after 3 attempts: HTTP 503';
 const rejected = (status = 'TO_BE_CREATED') =>
@@ -244,7 +245,7 @@ const otherList = { ...battlemetricsList, id: 3, battlemetricsID: 'bm-3', name: 
 const failing = [
   rejected(),
   rejected('TO_BE_DELETED'),
-  rejected(),
+  rejected('TO_BE_DELETED'),
   exportBan('TO_BE_CREATED'),
   exportBan('TO_BE_DELETED')
 ];
@@ -258,21 +259,24 @@ assert.strictEqual(other.requests, 1);
 assert.deepStrictEqual(errorLines(), [
   `Failed to create export ban (ID: ${failing[0].id}): ${invalid}`,
   `Failed to delete export ban (ID: ${failing[1].id}): ${deleteFailed}`,
-  `Failed to create export ban (ID: ${failing[2].id}): ${invalid}`,
+  `Failed to delete export ban (ID: ${failing[2].id}): ${deleteFailed}`,
   `Stopped exporting bans to BattleMetrics for Server's List "List" (ID: 1) until the next run, as 3 of its requests in a row failed.`
 ]);
 
 // Failures with changes made in between do not stop the list, so a few export bans BattleMetrics
-// refuses cannot hold up the rest of their list.
+// refuses cannot hold up the rest of their list. A deletion made starts the count again, and so
+// does a creation made. Creations and deletions take turns, so these are sent as they are listed:
+// two failed, a deletion made, two failed, a creation made and two failed. Without either reset,
+// three would fail in a row.
 const mixed = [
-  rejected(),
-  rejected(),
-  exportBan('TO_BE_CREATED'),
-  rejected(),
+  rejected('TO_BE_DELETED'),
   rejected(),
   exportBan('TO_BE_DELETED'),
   rejected(),
-  exportBan('TO_BE_CREATED')
+  rejected('TO_BE_DELETED'),
+  exportBan('TO_BE_CREATED'),
+  rejected('TO_BE_DELETED'),
+  rejected()
 ];
 const mixedCounts = await exportExportBans(...mixed);
 assert.deepStrictEqual(
@@ -281,7 +285,7 @@ assert.deepStrictEqual(
 );
 assert.ok(!errorLines().some((line) => line.startsWith('Stopped')));
 // The step counts the export bans it created and deleted apart, and those that failed.
-assert.deepStrictEqual(mixedCounts, exportCounts(8, [2, 1, 5], [0, 0, 0]));
+assert.deepStrictEqual(mixedCounts, exportCounts(8, [1, 1, 6], [0, 0, 0]));
 
 // It counts them on BattleMetrics and remote lists apart too: those made on BattleMetrics,
 // including one whose ban an earlier run made or that was already gone, those only marked for a
@@ -364,7 +368,8 @@ assert.deepStrictEqual(errorLines(), [
 // Once 3 BattleMetrics export ban lists in a row have stopped because BattleMetrics did not answer
 // or answered with a server error, BattleMetrics is most likely down, so the BattleMetrics export
 // bans left wait for the next run instead of each list waiting out its own timeouts. Remote lists'
-// export bans are still updated.
+// export bans are still updated, and do not count as changes made on BattleMetrics. The export bans
+// are listed in the order they are sent: creations and deletions in turns.
 const listNumbered = (id) => ({
   ...battlemetricsList,
   id,
@@ -376,36 +381,38 @@ const listStopped = (id, why) =>
 const unanswered = 'BattleMetrics did not answer a request, which it may have carried out';
 const down = [
   exportBan('TO_BE_CREATED', { list: listNumbered(11), request: timeOut }),
+  exportBan('TO_BE_DELETED', { list: remoteList }),
   exportBan('TO_BE_CREATED', { list: listNumbered(12), request: timeOut }),
-  exportBan('TO_BE_CREATED', { list: remoteList }),
+  exportBan('TO_BE_DELETED', { list: remoteList }),
   exportBan('TO_BE_CREATED', { list: listNumbered(13), request: timeOut }),
-  exportBan('TO_BE_CREATED', { list: listNumbered(14) }),
   exportBan('TO_BE_DELETED', { list: listNumbered(15) }),
+  exportBan('TO_BE_CREATED', { list: listNumbered(14) }),
   exportBan('TO_BE_CREATED', { list: remoteList })
 ];
 await exportExportBans(...down);
 assert.deepStrictEqual(
   down.map((ban) => ban.requests),
-  [1, 1, 0, 1, 0, 0, 0]
+  [1, 0, 1, 0, 1, 0, 0, 0]
 );
 assert.deepStrictEqual(
-  down.map((ban) => ban.status),
+  down.map((ban) => [ban.status, Boolean(ban.destroyed)]),
   [
-    'TO_BE_CREATED',
-    'TO_BE_CREATED',
-    'CREATED',
-    'TO_BE_CREATED',
-    'TO_BE_CREATED',
-    'TO_BE_DELETED',
-    'CREATED'
+    ['TO_BE_CREATED', false],
+    ['TO_BE_DELETED', true],
+    ['TO_BE_CREATED', false],
+    ['TO_BE_DELETED', true],
+    ['TO_BE_CREATED', false],
+    ['TO_BE_DELETED', false],
+    ['TO_BE_CREATED', false],
+    ['CREATED', false]
   ]
 );
 assert.deepStrictEqual(errorLines(), [
   `Failed to create export ban (ID: ${down[0].id}): ${timedOut}`,
   listStopped(11, unanswered),
-  `Failed to create export ban (ID: ${down[1].id}): ${timedOut}`,
+  `Failed to create export ban (ID: ${down[2].id}): ${timedOut}`,
   listStopped(12, unanswered),
-  `Failed to create export ban (ID: ${down[3].id}): ${timedOut}`,
+  `Failed to create export ban (ID: ${down[4].id}): ${timedOut}`,
   listStopped(13, unanswered),
   'Stopped exporting bans to BattleMetrics until the next run, as it did not answer or failed for 3 export ban lists in a row, so it is most likely down.'
 ]);

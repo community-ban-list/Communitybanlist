@@ -42,6 +42,60 @@ const invalidWebhookLists = new Set();
 // bans to their new accounts, which queues two players for each, makes it slower.
 const SLOW_REPUTATION_POINTS_MS = 12 * 1000;
 
+// The export bans given, as read, the longest waiting first, in turns: one to create and then one
+// to delete, each the longest waiting of its kind first, starting with the kind whose first has
+// waited longer, so neither kind holds up the other by more than one export ban each.
+function inTurns(exportBans) {
+  const creations = exportBans.filter(({ status }) => status === 'TO_BE_CREATED');
+  const deletions = exportBans.filter(({ status }) => status !== 'TO_BE_CREATED');
+  const turns =
+    deletions.length > 0 && (creations.length === 0 || exportBans[0] === deletions[0])
+      ? [deletions, creations]
+      : [creations, deletions];
+  const order = [];
+  for (let i = 0; i < Math.max(creations.length, deletions.length); i++)
+    for (const kind of turns) if (i < kind.length) order.push(kind[i]);
+  return order;
+}
+
+// The order a run sends export bans in, given them as read, the longest waiting first, and when
+// the run started (startedAt, in milliseconds), if it was given.
+// - Export bans claimed by an earlier run go first, so a ban BattleMetrics may have made for one is
+//   looked for, and recorded, early in the run. Claiming one changed its time, which would put it
+//   behind every export ban queued since, and those could hold it up for more runs.
+// - Then those queued since the run started, by its import and recalculation of export bans, and
+//   then those left from earlier runs, each in turns (see inTurns). A ban list paused queues at
+//   once the deletion of every export ban its bans gave, e.g. 21,921 for a list with 2,128 bans,
+//   and one that counts again their creation, which the importer's budget of BattleMetrics
+//   requests takes hours to send. In the order they were read, every export ban queued in the runs
+//   after, such as those of a new ban or of a ban lifted meanwhile, would wait those hours too. Now
+//   they go first in the run that queued them, and in the run that queued the backlog, those of
+//   the other kind take turns with it.
+// It does not help every export ban past a backlog. One of the same kind queued in the same run
+// keeps its place among it, the longest waiting first, and so does one a run queued but did not
+// send, e.g. as BattleMetrics did not answer, which counts as left from an earlier run in the
+// next. They wait as long as they did before. As a list's export bans queued since go first, a
+// few of them refused in a row stop the list before its older ones are tried. And in the service,
+// startedAt is when the cycle began, before it waited for the run lock, so those a run by hand
+// queued in that wait count as queued since.
+// An export ban's time is kept in whole seconds, the column holding no fractions of one, so one
+// changed just before the run started can have the same time as one changed just after. Only one
+// whose time is after the start, rounded up to a whole second, counts as queued since, which no
+// time kept for a change before the start can be, whether cut or rounded to the second. That
+// leaves a margin of up to a second or so, which costs nothing: export bans are queued minutes
+// into a run, after the import. Without startedAt, e.g. in a test, none counts as queued since.
+function exportOrder(exportBans, startedAt) {
+  const queuedSince = (exportBan) =>
+    Number.isFinite(startedAt) &&
+    new Date(exportBan.updatedAt).getTime() > Math.ceil(startedAt / 1000) * 1000;
+  const unclaimed = exportBans.filter(({ battlemetricsID }) => battlemetricsID !== 'pending');
+  return [
+    ...exportBans.filter(({ battlemetricsID }) => battlemetricsID === 'pending'),
+    ...inTurns(unclaimed.filter(queuedSince)),
+    ...inTurns(unclaimed.filter((exportBan) => !queuedSince(exportBan)))
+  ];
+}
+
 export default class Core {
   // The statements that recalculate players' reputation points and ranks each run on their own,
   // outside a transaction, and lock the players and bans they read as they go. A bot command that
@@ -153,15 +207,17 @@ export default class Core {
 
   // Send the export bans' changes to their lists, counting in counts how many were queued, and how
   // many were created, deleted and failed, in all and for each type of list (remote and
-  // battlemetrics), also when the step stops part-way.
-  static async exportExportBans(counts = {}) {
+  // battlemetrics), also when the step stops part-way. startedAt is when the run started, in
+  // milliseconds, which says which export bans the run queued (see exportOrder).
+  static async exportExportBans(counts = {}, { startedAt } = {}) {
     Logger.verbose('Core', 2, 'Exporting Bans...');
     const profileStartTime = Date.now();
     deletedWebhooks.clear();
     invalidWebhookLists.clear();
     // Get bans that need exporting, the longest waiting first. An export ban BattleMetrics refused
-    // was changed when its claim was released, so it goes to the back of the queue, and cannot
-    // hold up the rest of its list run after run.
+    // was changed when its claim was released, so it goes behind the others of its kind left from
+    // earlier runs, and cannot hold up the rest of its list run after run, though while few of its
+    // kind are left, it can come up early in a run, in turns with the other kind (see exportOrder).
     const queuedExportBans = await ExportBan.findAll({
       where: { status: { [Op.in]: ['TO_BE_CREATED', 'TO_BE_DELETED'] } },
       include: [ExportBanList, SteamUser],
@@ -181,7 +237,7 @@ export default class Core {
     // created wait until it has one, rather than being sent to BattleMetrics, and failing, on every
     // run. Its bans to be deleted are still deleted, as that needs no ban list.
     const listsWithoutBanList = {};
-    const exportBans = queuedExportBans.filter((exportBan) => {
+    const sendable = queuedExportBans.filter((exportBan) => {
       const { ExportBanList: exportBanList } = exportBan;
       if (
         exportBan.status !== 'TO_BE_CREATED' ||
@@ -200,13 +256,8 @@ export default class Core {
         `Skipped ${count} bans to add to ${exportBanList.server}'s List "${exportBanList.name}" (ID: ${exportBanList.id}), as it has no BattleMetrics ban list to add them to.`
       );
 
-    // Export bans claimed by an earlier run go first, so a ban BattleMetrics may have made for one is
-    // looked for, and recorded, early in the run. Claiming one changed its time, which would put it
-    // behind every export ban queued since, and those could hold it up for more runs. The others
-    // keep their order.
-    exportBans.sort(
-      (a, b) => (b.battlemetricsID === 'pending') - (a.battlemetricsID === 'pending')
-    );
+    // The order the export bans are sent in (see exportOrder).
+    const exportBans = exportOrder(sendable, startedAt);
 
     // Tally the number of changes per ban list.
     const listChangeCount = {};

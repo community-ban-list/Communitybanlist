@@ -47,6 +47,12 @@ import { checkRunLock, reportProgress, stopIfRequested } from './run-control.js'
 // recalculated with the lists the row names, or the next run checks them: e.g. a list paused and
 // resumed again before all its players were settled has the players recalculated without its bans
 // found again, as the row still names it.
+//
+// While players are left, the row also keeps the lists paused, or no longer paused, since the last
+// check that left none (changedBanLists), adding those of each run that sees another change, so
+// that each run until none are left says which lists changed, as the first did. Without them, a
+// later run, which finds the paused lists the row names unchanged, would say that bans were removed
+// by hand, e.g. the second of the three runs that settle the players of a list with 2,500.
 
 // The ImporterState row that keeps when the run that last checked started, when it checked, what
 // it found, and the paused lists it left out. The bot reads those lists, by the same name (see
@@ -132,31 +138,47 @@ export function dueAt({ last, hours, cadenceSeconds, startedAt }) {
   return last + hours * HOUR - Math.min(LEEWAY, (cadenceSeconds * 1000) / 10);
 }
 
-// The paused lists a row says the check last left out, and whether players it found then are still
-// left, from a row of an older version, without them, as none and not.
+// A row's list of ban list IDs, each once and in order, or null when it has none, as a row of an
+// older version has none.
+function idsOf(ids) {
+  return Array.isArray(ids)
+    ? [...new Set(ids.filter((id) => Number.isSafeInteger(id) && id > 0))].sort((a, b) => a - b)
+    : null;
+}
+
+// The paused lists a row says the check last left out, whether players it found then are still
+// left, and while they are, the lists whose pause changed since the last check that left none,
+// from a row of an older version, without them, as none, not, and not known (null).
 function settledOf(row) {
-  const ids = row?.value?.excludedBanLists;
+  const pending = row?.value?.pending === true;
   return {
-    excluded: Array.isArray(ids)
-      ? [...new Set(ids.filter((id) => Number.isSafeInteger(id) && id > 0))].sort((a, b) => a - b)
-      : [],
-    pending: row?.value?.pending === true
+    excluded: idsOf(row?.value?.excludedBanLists) ?? [],
+    pending,
+    changed: pending ? idsOf(row?.value?.changedBanLists) : null
   };
 }
 
-// Whether two lists of ban list IDs, each in order, hold the same IDs.
-const sameIDs = (a, b) => a.length === b.length && a.every((id, index) => id === b[index]);
+// The IDs in either of two lists of ban list IDs, each once and in order.
+const allIDs = (a, b) => [...new Set([...a, ...b])].sort((x, y) => x - y);
 
-// What changed in the paused lists since the check last left out those in before, now that those
-// in after are left out, for the log channel, e.g. "ban list 46 was paused and ban lists 7 and 9
+// The IDs in only one of two lists of ban list IDs, in order: the lists whose pause changed, from
+// those in before left out to those in after.
+const changedIDs = (before, after) =>
+  allIDs(
+    before.filter((id) => !after.includes(id)),
+    after.filter((id) => !before.includes(id))
+  );
+
+// What changed in the paused lists, given the lists whose pause changed (changed) and the lists
+// left out now (after), for the log channel, e.g. "ban list 46 was paused and ban lists 7 and 9
 // are no longer paused", as they count again or were removed, or null when nothing did.
-function describePausedChange(before, after) {
+function describePausedChange(changed, after) {
   const names = (ids) =>
     ids.length === 1
       ? `ban list ${ids[0]}`
       : `ban lists ${ids.slice(0, -1).join(', ')} and ${ids.at(-1)}`;
-  const paused = after.filter((id) => !before.includes(id));
-  const counting = before.filter((id) => !after.includes(id));
+  const paused = changed.filter((id) => after.includes(id));
+  const counting = changed.filter((id) => !after.includes(id));
   const parts = [];
   if (paused.length > 0)
     parts.push(`${names(paused)} ${paused.length === 1 ? 'was' : 'were'} paused`);
@@ -171,10 +193,12 @@ function describePausedChange(before, after) {
 // maxQueued a run. A player's ID is shown as written (logText), as players saved before SteamIDs
 // were checked can have other IDs, e.g. the address of a Steam profile named by its player. When
 // the paused lists changed since the last check (pausedChange, as describePausedChange gives it),
-// the line says so, as that is why their points no longer match.
+// the line says so, as that is why their points no longer match. So it does while players found
+// after a change are left (settling), though a row of an older version does not say which lists
+// changed.
 function describeQueued(
   players,
-  { left = 0, stopped = false, maxQueued = MAX_QUEUED, pausedChange = null } = {}
+  { left = 0, stopped = false, maxQueued = MAX_QUEUED, pausedChange = null, settling = false } = {}
 ) {
   const examples = players.slice(0, MAX_EXAMPLES).map(({ id, reputationPoints, points }) => {
     const had =
@@ -192,7 +216,9 @@ function describeQueued(
     rest = ` It queues at most ${plural(maxQueued, 'player')} a run, so the recalculation after it stays short: the other ${formatCount(left)} are left for the next runs, as the check is due again until none are left.`;
   const why = pausedChange
     ? `${pausedChange[0].toUpperCase()}${pausedChange.slice(1)} since the last check: a paused ban list's bans count for nothing.`
-    : 'This means bans were removed, or changed, without queueing their players, e.g. as a ban list was deleted by hand rather than with /banlist remove.';
+    : settling
+      ? "The paused ban lists changed since the last check, and these players were left for this run: a paused ban list's bans count for nothing."
+      : 'This means bans were removed, or changed, without queueing their players, e.g. as a ban list was deleted by hand rather than with /banlist remove.';
   return `Queued ${plural(players.length, 'player')} for a recalculation, as their reputation points did not match their bans: ${examples.join(', ')}${more}. ${why}${rest}`;
 }
 
@@ -208,7 +234,8 @@ function describeQueued(
 // the next run to tell when the check is due: a check that left players for the next runs, as it
 // queued as many as it may, stopped part-way or failed, saves no row, so the next run checks
 // again, unless the paused lists changed: it then saves them, with the time of the check before,
-// and that players are left (pending), so the next run checks again too. It leaves out the bans of
+// that players are left (pending) and which lists changed, so the next run checks again too, and
+// says why. It leaves out the bans of
 // the lists paused as the run saw them (see paused-lists.js), and is also due when those differ
 // from the ones its row names, or players are left, even when the setting is 0, which turns off
 // only the daily check. hours is the setting, cadenceSeconds how often runs start and startedAt
@@ -236,12 +263,15 @@ export async function checkReputationPoints(
   const { excluded } = await pausedBanLists({ startedAt });
   const row = await retryOperation(() => ImporterState.findByPk(STATE_ROW));
   const settled = settledOf(row);
-  const pausedChange = sameIDs(excluded, settled.excluded)
-    ? null
-    : describePausedChange(settled.excluded, excluded);
+  // The lists whose pause changed since the row was saved, and those since the last check that
+  // left no players: while players are left, those the row keeps, with this run's.
+  const changedNow = changedIDs(settled.excluded, excluded);
+  const changed =
+    settled.pending && settled.changed ? allIDs(settled.changed, changedNow) : changedNow;
+  const pausedChange = changed.length > 0 ? describePausedChange(changed, excluded) : null;
 
   // With nothing to settle, the check runs only when it is due by time.
-  if (pausedChange === null && !settled.pending) {
+  if (changedNow.length === 0 && !settled.pending) {
     if (setting.hours === 0) {
       Object.assign(counts, { ran: false, off: true });
       Logger.verbose(
@@ -273,7 +303,9 @@ export async function checkReputationPoints(
     2,
     pausedChange
       ? `Checking players' reputation points against their bans, as ${pausedChange} since the last check...`
-      : "Checking players' reputation points against their bans..."
+      : settled.pending
+        ? "Checking players' reputation points against their bans, as players found since the paused ban lists changed are left..."
+        : "Checking players' reputation points against their bans..."
   );
   const statement = findMismatched(excluded);
   const [{ checked } = {}] = await retryOperation(() =>
@@ -321,7 +353,8 @@ export async function checkReputationPoints(
           left: counts.left,
           stopped,
           maxQueued,
-          pausedChange
+          pausedChange,
+          settling: settled.pending
         })
       );
   }
@@ -331,13 +364,19 @@ export async function checkReputationPoints(
   // When the paused lists changed, the row says which are now left out, as the players this run
   // queued are recalculated without their bans, and that players are left, so the next run checks
   // again whether or not it is due by time, and then knows which lists those players' points left
-  // out. The time of the last check that finished is kept.
+  // out, and which lists changed, to say so too. The time of the last check that finished is kept.
+  // A row that already names the lists left out now is not saved again.
   if (counts.left > 0) {
-    if (pausedChange !== null)
+    if (changedNow.length > 0)
       await retryOperation(() =>
         ImporterState.upsert({
           name: STATE_ROW,
-          value: { ...(row?.value ?? {}), excludedBanLists: excluded, pending: true }
+          value: {
+            ...(row?.value ?? {}),
+            excludedBanLists: excluded,
+            changedBanLists: changed,
+            pending: true
+          }
         })
       );
     Logger.verbose(
