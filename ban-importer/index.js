@@ -99,7 +99,9 @@ if (TASKS_TO_COMPLETE.UPDATE_EXPORT_BANS && writes)
   });
 if (TASKS_TO_COMPLETE.EXPORT_EXPORT_BANS && writes)
   steps.push({
-    ...counted('exportExportBans', (counts) => Core.exportExportBans(counts)),
+    ...counted('exportExportBans', (counts, { startedAt } = {}) =>
+      Core.exportExportBans(counts, { startedAt })
+    ),
     needs: 'native-false'
   });
 

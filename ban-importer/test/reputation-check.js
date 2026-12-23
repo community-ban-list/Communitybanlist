@@ -1003,8 +1003,9 @@ assert.strictEqual(
   "Checking players' reputation points against their bans, as ban lists 1 and 2 were paused since the last check..."
 );
 
-// A row saved while players were left by the version before it kept which lists changed: the run
-// cannot name them, but still says the paused lists changed, not that bans were removed by hand.
+// A row that the version before this one saved while players were left does not say which lists
+// changed: the run cannot name them, but still says the paused lists changed, not that bans were
+// removed by hand.
 reset();
 seedPaused();
 pausedRows = [{ banList: 2, resumedAt: null }];

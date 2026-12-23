@@ -220,7 +220,8 @@ async function loadIndex({ dryRun = false, env = {} } = {}) {
     ['checkReputationPoints', { cadenceSeconds: 3600, startedAt: START }],
     ['updateSteamUserInfo', { cadenceSeconds: 3600 }],
     ['updateReputationPoints', { cadenceSeconds: 3600, startedAt: START }],
-    ['updateExportBans', { cadenceSeconds: 3600, startedAt: START }]
+    ['updateExportBans', { cadenceSeconds: 3600, startedAt: START }],
+    ['exportExportBans', { startedAt: START }]
   ]);
   index.options.length = 0;
   for (const step of [steps[0], steps[3]])

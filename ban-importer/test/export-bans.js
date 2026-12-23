@@ -113,16 +113,21 @@ const added = (list) =>
 const removed = (list) =>
   `${webhook(list)}: Player has been removed from your export ban list. (#ff0000)`;
 
-// An export ban as the run first reads it, with the given battlemetricsID. Reading it again finds
-// it the same, or with the fields in again, or not at all when again is null, and its BattleMetrics
-// work resolves with result.
+// An export ban as the run first reads it, with the given battlemetricsID, last changed at
+// updatedAt. Reading it again finds it the same, or with the fields in again, or not at all when
+// again is null, and its BattleMetrics work resolves with result.
 let exportBanCount = 0;
-function exportBan(status, list, { result, again = {}, battlemetricsID = null } = {}) {
+function exportBan(
+  status,
+  list,
+  { result, again = {}, battlemetricsID = null, updatedAt = new Date(0) } = {}
+) {
   const id = `7656119800000${String(++exportBanCount).padStart(4, '0')},${list.id}`;
   const fields = {
     id,
     status,
     battlemetricsID,
+    updatedAt,
     ExportBanList: list,
     SteamUser: { id, name: 'Player' }
   };
@@ -152,11 +157,12 @@ function exportBan(status, list, { result, again = {}, battlemetricsID = null } 
   };
 }
 
-async function exportExportBans(exportBans) {
+// Run the step on the export bans given, as a run that started at startedAt, if given.
+async function exportExportBans(exportBans, startedAt) {
   for (const list of [events, logs, alerts, reads]) list.length = 0;
   bansByListMaps.clear();
   queued = exportBans;
-  await Core.exportExportBans();
+  await Core.exportExportBans({}, startedAt === undefined ? undefined : { startedAt });
 }
 
 const reported = () =>
@@ -297,9 +303,9 @@ const reported = () =>
 
 // Export bans to create and to delete take turns, each the longest waiting of its kind first,
 // starting with the kind whose first has waited longer, so a backlog of one kind cannot hold up the
-// other: after a ban list is paused, the deletions of its players' export bans, queued at once, do
-// not hold up a new ban queued after them, and after it counts again, the export bans made again do
-// not hold up the deletion of a ban lifted meanwhile. Claimed export bans still go first.
+// other, e.g. in the run that pauses a list, which queues the deletions of its players' export bans
+// with a new ban's creations. Claimed export bans still go first. These runs are given no start,
+// so every export ban counts as left from an earlier run (see below).
 {
   const list = battlemetricsList(13);
   const deletions = Array.from({ length: 5 }, () => exportBan('TO_BE_DELETED', list));
@@ -334,6 +340,64 @@ const reported = () =>
       `destroy ${remoteDeletions[1].id}`,
       `destroy ${remoteDeletions[2].id}`
     ]
+  );
+}
+
+// Export bans queued since the run started go before those left from earlier runs, each group in
+// turns, so a backlog holds up none queued since, of either kind: after a pause, neither a new
+// ban's creations nor a lifted ban's deletion wait behind the deletions left, and after a list
+// counts again, a new ban's creations do not wait behind the creations left. Times are kept in
+// whole seconds, which MySQL may round up, so one changed in the second the run started counts as
+// left from an earlier run, e.g. one whose claim the run before released, as BattleMetrics refused
+// it.
+{
+  const list = battlemetricsList(14);
+  const at = (time) => new Date(`2026-12-23T${time}Z`);
+  const startedAt = at('15:00:00.400').getTime();
+  const claimed = exportBan('TO_BE_CREATED', list, {
+    battlemetricsID: 'pending',
+    updatedAt: at('14:40:00')
+  });
+  const backlog = Array.from({ length: 6 }, () =>
+    exportBan('TO_BE_DELETED', list, { updatedAt: at('14:50:20') })
+  );
+  const refused = exportBan('TO_BE_CREATED', list, { updatedAt: at('14:59:59') });
+  const startSecond = exportBan('TO_BE_CREATED', list, { updatedAt: at('15:00:01') });
+  const newBan = Array.from({ length: 2 }, () =>
+    exportBan('TO_BE_CREATED', list, { updatedAt: at('15:02:30') })
+  );
+  const lifted = exportBan('TO_BE_DELETED', list, { updatedAt: at('15:02:31') });
+  await exportExportBans([claimed, ...backlog, refused, startSecond, ...newBan, lifted], startedAt);
+  assert.deepStrictEqual(
+    reads,
+    [
+      claimed,
+      newBan[0],
+      lifted,
+      newBan[1],
+      backlog[0],
+      refused,
+      backlog[1],
+      startSecond,
+      ...backlog.slice(2)
+    ].map(({ id }) => id)
+  );
+
+  // After a list counts again, the creations left go after a new ban's, which a run given no
+  // start sends last.
+  const remade = Array.from({ length: 5 }, () =>
+    exportBan('TO_BE_CREATED', list, { updatedAt: at('14:50:20') })
+  );
+  const newCreation = exportBan('TO_BE_CREATED', list, { updatedAt: at('15:03:00') });
+  await exportExportBans([...remade, newCreation], startedAt);
+  assert.deepStrictEqual(
+    reads,
+    [newCreation, ...remade].map(({ id }) => id)
+  );
+  await exportExportBans([...remade, newCreation]);
+  assert.deepStrictEqual(
+    reads,
+    [...remade, newCreation].map(({ id }) => id)
   );
 }
 
