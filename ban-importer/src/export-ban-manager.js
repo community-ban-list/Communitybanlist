@@ -264,7 +264,16 @@ export default class ExportBanManager {
         ).toFixed(2)}s`
       );
 
-      // Mark Steam users as updated.
+      // Stamp the batch's players that were queued for a recalculation of their export bans
+      // (lastRefreshedExport NULL) with the time, so they are no longer queued. Nothing reads the
+      // time, and stamping every player, as this did, rewrote every row of SteamUsers every run:
+      // about 69,000 rows, most of the database's writes to disk. Every player is still
+      // recalculated each run, so the queue is not yet a reliable list of the players to
+      // recalculate: a player queued while the batch runs is stamped here too, clearOrphanedUsers
+      // stamps players left with no bans earlier in the run, the players of a ban list paused or
+      // counting again are queued only by the reputation check, at most 1,000 a run (see
+      // reputation-check.js), and nothing queues a player when an export ban list or its configs
+      // change, or a ban grows older than a list's maxBanAge.
       await retryOperation(() =>
         SteamUser.update(
           {
@@ -274,7 +283,8 @@ export default class ExportBanManager {
             where: {
               id: {
                 [Op.in]: batch.map((steamUser) => steamUser.id)
-              }
+              },
+              lastRefreshedExport: { [Op.is]: null }
             }
           }
         )

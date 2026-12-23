@@ -69,6 +69,15 @@ function andNotExcluded(excludedBanLists) {
   return condition ? ` AND ${condition}` : '';
 }
 
+// How the importer's statement joins the configs, as optimizer hints. Left to itself, MySQL looks
+// up a list's configs by the list, for each ban and list, and keeps those for the ban's ban list:
+// about 120,000 reads for a batch of 250 production players, more than half the statement's time.
+// NO_INDEX(EBLC) makes it read the configs once instead, and join them by list and ban list in a
+// hash table, which finds the same rows in about half the time. BNL(EBLC) keeps that hash join
+// when the server's block_nested_loop switch is off, with which NO_INDEX alone would read every
+// config for each ban and list, more than ten times slower than without the hints.
+const CONFIG_JOIN_HINTS = '/*+ NO_INDEX(EBLC) BNL(EBLC) */';
+
 // The export bans that the players with these Steam IDs qualify for, on every export ban list, as
 // new ExportBans rows: [{ id, status, steamUser, exportBanList }], leaving out the bans of the ban
 // lists with the IDs in excludedBanLists. The caller chooses the transaction it runs in.
@@ -82,7 +91,7 @@ export function membershipForPlayers(steamUserIDs, { transaction, excludedBanLis
         steamUser,
         exportBanList
       FROM (
-        SELECT
+        SELECT ${CONFIG_JOIN_HINTS}
           EBL.id AS "exportBanList",
           B.steamUser AS "steamUser",
           EBL.threshold AS "threshold",
