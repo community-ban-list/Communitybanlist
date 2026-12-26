@@ -12,7 +12,7 @@ const Bottleneck = createRequire(import.meta.url)('bottleneck');
 // The web server keeps the newest message it posts to the log channel in the database, for the
 // importer service to keep its status message below it. Load the web server's entry point,
 // index.js, with the real logger and the real recorder (scbl-lib/db/log-channel.js), and
-// stand-ins for Discord, the database, Koa and the sign-in checks, and check that it starts
+// stand-ins for Discord, the database, Koa and the sign-in secret check, and check that it starts
 // recording as it starts, and that a database that is missing the importer's table, is down, or
 // never answers, never stops or holds up its lines to the log channel. It also checks how long the
 // server that index.js starts keeps connections open.
@@ -145,7 +145,6 @@ async function loadWebServer() {
         }
       }
     },
-    './src/auth/openid-request-timeout.js': { default: () => {} },
     './src/jwt-secret.js': { default: () => null },
     './src/shutdown.js': { default: () => ({ setServer() {} }) }
   });

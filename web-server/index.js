@@ -3,7 +3,6 @@ import { connect, recordLogMessages } from 'scbl-lib/db';
 import { describeError, stackTrace } from 'scbl-lib/utils';
 
 import server from './src/app.js';
-import limitOpenIDRequests from './src/auth/openid-request-timeout.js';
 import checkJwtSecret from './src/jwt-secret.js';
 import stopOnSignals from './src/shutdown.js';
 
@@ -37,9 +36,6 @@ if (jwtSecretProblem?.fatal) {
   process.exit(1);
 }
 if (jwtSecretProblem) console.warn(`Warning: ${jwtSecretProblem.message}`);
-
-// Steam sign-ins are checked with Steam by the OpenID library, which sets no time limit itself.
-limitOpenIDRequests();
 
 // On SIGTERM, which docker stop sends, or SIGINT, answer the requests under way and close the
 // database before exiting (see src/shutdown.js).
