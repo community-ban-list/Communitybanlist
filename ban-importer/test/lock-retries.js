@@ -8,12 +8,12 @@ import describeError from '../../scbl-lib/utils/describe-error.js';
 
 // Check that the statements that recalculate players' reputation points, ranks and export bans are
 // run again when MySQL ends them in a deadlock or a lock wait timeout, as a bot command that
-// deletes ban lists' bans at the same time can make it: a statement made on its own as a whole, and
-// the read of the export bans players qualify for as its whole transaction, never as a statement of
-// a transaction MySQL rolled back. Other errors are not retried. There is no database: a stand-in
-// records each statement and transaction, and fails those a check names, as MySQL would, and the
-// waits between attempts are skipped but recorded. core.js and export-ban-manager.js are loaded
-// with the real apply-list.js and run-control.js.
+// deletes ban lists' bans at the same time can make it, each statement on its own as a whole. The
+// read of the export bans players qualify for neither locks rows nor waits for a lock, so what it
+// is run again after is the database being out of reach, here a lost connection. Other errors are
+// not retried. There is no database: a stand-in records each statement and transaction, and fails
+// those a check names, as MySQL would, and the waits between attempts are skipped but recorded.
+// core.js and export-ban-manager.js are loaded with the real apply-list.js and run-control.js.
 
 // Stand-ins for Sequelize's errors, with MySQL's error number, as Sequelize gives it.
 class DatabaseError extends Error {
@@ -30,6 +30,20 @@ const deadlock = () =>
 const lockWaitTimeout = () =>
   new DatabaseError('Lock wait timeout exceeded; try restarting transaction', 1205);
 const syntaxError = () => new DatabaseError('You have an error in your SQL syntax', 1064);
+// Sequelize's error for a statement whose connection the server closed: a DatabaseError with
+// mysql2's code for it, as Sequelize 6 gives it.
+const connectionLost = () =>
+  Object.assign(new DatabaseError('Connection lost: The server closed the connection.'), {
+    original: { code: 'PROTOCOL_CONNECTION_LOST', fatal: true }
+  });
+// Sequelize's error for a connection it could not make, and the rule by which the real
+// isDatabaseUnavailable (scbl-lib/db/sequelize.js) takes an error for the database being out of
+// reach.
+class ConnectionError extends Error {}
+const DROPPED_CONNECTION_CODES = ['ER_SERVER_SHUTDOWN', 'PROTOCOL_CONNECTION_LOST', 'ECONNRESET'];
+const isDatabaseUnavailable = (err) =>
+  err instanceof ConnectionError ||
+  (err instanceof DatabaseError && DROPPED_CONNECTION_CODES.includes(err.original?.code));
 
 // What the database was sent, in order: each statement, by its kind, with the transaction it was in
 // or null, and each transaction's start and end.
@@ -108,8 +122,7 @@ let players = [];
 let qualifies = {};
 const stamped = [];
 async function membershipForPlayers(steamUserIDs, { transaction }) {
-  assert.strictEqual(transaction.isolationLevel, 'SERIALIZABLE');
-  assert.strictEqual(transaction.open, true);
+  assert.strictEqual(transaction, null);
   send('generate', transaction);
   return steamUserIDs.flatMap((steamUser) =>
     (qualifies[steamUser] ?? []).map((list) => ({
@@ -181,10 +194,9 @@ const stubs = {
   'scbl-lib/player-ids': { ...playerIds },
   'scbl-lib/db/sequelize': {
     ForeignKeyConstraintError,
-    isDatabaseUnavailable: () => false,
+    isDatabaseUnavailable,
     Op,
     QueryTypes: sequelize.QueryTypes,
-    Transaction: { ISOLATION_LEVELS: { SERIALIZABLE: 'SERIALIZABLE' } },
     ValidationError
   },
   'scbl-lib/utils': {
@@ -341,10 +353,10 @@ const RECALCULATED = [
   ['C,1', 'TO_BE_DELETED']
 ];
 
-// Without a failure, the batch reads in one SERIALIZABLE transaction which export bans its players
-// qualify for, and then reads and writes the export bans with one statement for each kind of
-// change, each on its own: A's are created, B's is created again, C's is queued to be deleted and
-// D's deleted, and the players are marked as recalculated.
+// Without a failure, the batch reads which export bans its players qualify for with one statement
+// outside any transaction, and then reads and writes the export bans with one statement for each
+// kind of change, each on its own: A's are created, B's is created again, C's is queued to be
+// deleted and D's deleted, and the players are marked as recalculated.
 reset();
 setUpExportBans();
 let counts = {};
@@ -357,36 +369,24 @@ const WRITES = [
   ['destroy', null],
   ['stamp', null]
 ];
-assert.deepStrictEqual(
-  events,
-  [
-    ['begin', 1, 'SERIALIZABLE'],
-    ['generate', 1],
-    ['commit', 1]
-  ].concat(WRITES)
-);
+assert.deepStrictEqual(events, [['generate', null]].concat(WRITES));
 assert.deepStrictEqual(
   [tableState(), stamped, counts.players, delays],
   [RECALCULATED, players, 4, []]
 );
 
-// A deadlock in that read rolls back its whole transaction, so the transaction is run again, as a
-// new one, 5 seconds later, and the statement is never sent again in the one MySQL rolled back.
-// The batch then goes on as usual.
+// A lost connection fails that read, which is then sent again by itself, 5 seconds later, still
+// outside any transaction. The batch then goes on as usual.
 reset();
 setUpExportBans();
-fail('generate', deadlock());
+fail('generate', connectionLost());
 counts = {};
 await ExportBanManager.updateExportBans(counts);
 assert.deepStrictEqual(
   events,
   [
-    ['begin', 1, 'SERIALIZABLE'],
-    ['generate', 1],
-    ['rollback', 1],
-    ['begin', 2, 'SERIALIZABLE'],
-    ['generate', 2],
-    ['commit', 2]
+    ['generate', null],
+    ['generate', null]
   ].concat(WRITES)
 );
 assert.deepStrictEqual([tableState(), counts.players, delays], [RECALCULATED, 4, [5000]]);
@@ -404,9 +404,7 @@ fail('stamp', lockWaitTimeout(), deadlock());
 counts = {};
 await ExportBanManager.updateExportBans(counts);
 assert.deepStrictEqual(events, [
-  ['begin', 1, 'SERIALIZABLE'],
-  ['generate', 1],
-  ['commit', 1],
+  ['generate', null],
   ['read', null],
   ['create', null],
   ['create', null],
@@ -436,5 +434,5 @@ assert.deepStrictEqual(
 );
 
 console.log(
-  'Lock retry checks passed: reputation points, orphans and ranks sent again as whole statements, the export recalculation read run again as a new transaction, its writes sent again on their own, and other errors not retried.'
+  'Lock retry checks passed: reputation points, orphans and ranks sent again as whole statements, the export recalculation read sent again after a lost connection, outside any transaction, its writes sent again on their own, and other errors not retried.'
 );

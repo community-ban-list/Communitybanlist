@@ -74,14 +74,52 @@ const PIECES = {
   QUALIFIES: 'SUM(activePoints) + SUM(expiredPoints) >= MAX(threshold)'
 };
 
-// The statement the importer ran before it moved here. The move must not change what it does, so
-// apart from spacing it is the same, but for the check that a player's ID is a SteamID64, and the
-// hints on how MySQL joins the configs, both added since. The hints change how MySQL finds the
-// rows, not which (see export-membership-mysql.js).
+// The statement the importer ran before it moved here, in the middle of the one it runs now: apart
+// from spacing it is the same, but for the check that a player's ID is a SteamID64, the hints on
+// how MySQL joins the configs, and the lists it is run for, which are added since. It now works out
+// who is on each group of lists that score alike once, for the list in the group with the lowest
+// ID, and gives the players found to every list in the group. The hints change how MySQL finds the
+// rows, not which, and the groups give each list the players it would have alone (see
+// export-membership-mysql.js).
 const IMPORTER_STATEMENT = `
+  WITH
+  ListConfigs AS (
+    SELECT
+      EBLC.exportBanList AS exportBanList,
+      MAX(IFNULL(EBLC.activePoints, EBL.defaultActivePoints)) AS activePoints,
+      SUM(IFNULL(EBLC.expiredPoints, EBL.defaultExpiredPoints)) AS expiredPoints
+    FROM ExportBanListConfigs EBLC
+    JOIN ExportBanLists EBL ON EBL.id = EBLC.exportBanList
+    GROUP BY EBLC.exportBanList, EBLC.banList
+  ),
+  ListGroups AS (
+    SELECT
+      EBL.id AS exportBanList,
+      MIN(EBL.id) OVER (
+        PARTITION BY
+          IF(
+            EXISTS (
+              SELECT 1 FROM ListConfigs LC
+              WHERE LC.exportBanList = EBL.id
+                AND NOT (
+                  LC.activePoints <=> EBL.defaultActivePoints
+                  AND LC.expiredPoints <=> EBL.defaultExpiredPoints
+                )
+            ),
+            EBL.id,
+            NULL
+          ),
+          EBL.threshold, EBL.defaultActivePoints, EBL.defaultExpiredPoints, EBL.maxBanAge
+      ) AS representative
+    FROM ExportBanLists EBL
+  )
   SELECT
-    CONCAT(steamUser, ",", exportBanList) AS "id",
+    CONCAT(M.steamUser, ",", LG.exportBanList) AS "id",
     "TO_BE_CREATED" AS "status",
+    M.steamUser AS "steamUser",
+    LG.exportBanList AS "exportBanList"
+  FROM (
+  SELECT
     steamUser,
     exportBanList
   FROM (
@@ -110,7 +148,7 @@ const IMPORTER_STATEMENT = `
         )
       ) AS "expiredPoints"
     FROM Bans B
-    CROSS JOIN ExportBanLists EBL
+    JOIN ExportBanLists EBL ON EBL.id IN (SELECT representative FROM ListGroups)
     LEFT JOIN ExportBanListConfigs EBLC ON EBL.id = EBLC.exportBanList AND B.banList = EBLC.banList
     WHERE (
       EBL.maxBanAge = 0 OR
@@ -120,6 +158,8 @@ const IMPORTER_STATEMENT = `
   ) A
   GROUP BY exportBanList, steamUser
   HAVING SUM(activePoints) + SUM(expiredPoints) >= MAX(threshold)
+  ) M
+  JOIN ListGroups LG ON LG.representative = M.exportBanList
 `;
 
 // The columns of a list that decide who is on it.
@@ -131,12 +171,13 @@ assert.deepStrictEqual(copy(SCORING_FIELDS), [
 ]);
 
 // The importer's statement gives the export bans a batch of players qualifies for, on every list,
-// in the transaction the importer gives it, and its rows are returned as Sequelize gives them.
+// in the transaction it is given, and its rows are returned as Sequelize gives them. The importer
+// gives it none (null), so it runs on its own and locks nothing it reads.
 const generated = [
   { id: '76561198000000001,7', status: 'TO_BE_CREATED', steamUser: '76561198000000001' }
 ];
 answer = () => generated;
-const transaction = { isolationLevel: 'SERIALIZABLE' };
+const transaction = { id: 'a transaction' };
 assert.strictEqual(
   await membershipForPlayers(['76561198000000001', '76561198000000002'], {
     transaction,
@@ -147,7 +188,8 @@ assert.strictEqual(
 assert.strictEqual(queries.length, 1);
 const [membership] = queries;
 assert.strictEqual(tidy(membership.sql), tidy(IMPORTER_STATEMENT));
-assert.match(tidy(membership.sql), /^SELECT CONCAT\(steamUser, ",", exportBanList\) AS "id"/);
+assert.match(tidy(membership.sql), /^WITH ListConfigs AS \(/);
+assert.match(tidy(membership.sql), /SELECT CONCAT\(M\.steamUser, ",", LG\.exportBanList\) AS "id"/);
 assert.match(
   tidy(membership.sql),
   /AND B\.steamUser IN \(\?\) GROUP BY EBL\.id, B\.steamUser, B\.banList/
@@ -159,6 +201,33 @@ assert.deepStrictEqual(copy(membership.options.replacements), [
   ['76561198000000001', '76561198000000002']
 ]);
 assert.strictEqual(placeholders(membership.sql), 1);
+// With no transaction, it runs on its own, and the statement is the same.
+queries.length = 0;
+await membershipForPlayers(['76561198000000001', '76561198000000002'], {
+  transaction: null,
+  excludedBanLists: []
+});
+assert.strictEqual(queries[0].options.transaction, null);
+assert.strictEqual(queries[0].sql, membership.sql);
+
+// The lists are grouped by every column that decides who is on a list, and the configs are
+// combined with the pieces the rule scores them with: of a list's configs for one ban list, the
+// largest active points and the sum of the expired points, each the list's default in place of
+// NULL. A config's points are compared with the defaults by <=>, as = would take a config that
+// differs from a NULL default for one that matches it.
+const CONFIG_ACTIVE_POINTS = 'IFNULL(EBLC.activePoints, EBL.defaultActivePoints)';
+const CONFIG_EXPIRED_POINTS = 'IFNULL(EBLC.expiredPoints, EBL.defaultExpiredPoints)';
+assert.ok(PIECES.ACTIVE_POINTS.includes(CONFIG_ACTIVE_POINTS));
+assert.ok(PIECES.EXPIRED_POINTS.includes(CONFIG_EXPIRED_POINTS));
+assert.strictEqual(times(membership.sql, `MAX(${CONFIG_ACTIVE_POINTS}) AS activePoints`), 1);
+assert.strictEqual(times(membership.sql, `SUM(${CONFIG_EXPIRED_POINTS}) AS expiredPoints`), 1);
+assert.ok(
+  tidy(membership.sql).includes(
+    `NULL), ${SCORING_FIELDS.map((field) => `EBL.${field}`).join(', ')}) AS representative`
+  )
+);
+assert.strictEqual(times(membership.sql, '<=>'), 2);
+assert.strictEqual(times(membership.sql, ' = EBL.default'), 0);
 
 // No paused ban list is left out of any of these, which is given as [].
 const NONE = { excludedBanLists: [] };
@@ -433,5 +502,5 @@ await assert.rejects(
 assert.strictEqual(queries.length, 0);
 
 console.log(
-  "Export membership checks passed: the importer's statement as it was, but for the ID check and the join hints, counts built from the same pieces, with every setting and config, and paused ban lists left out of each alike."
+  "Export membership checks passed: the importer's statement as it was, but for the ID check, the join hints and the groups of lists that score alike, counts built from the same pieces, with every setting and config, and paused ban lists left out of each alike."
 );

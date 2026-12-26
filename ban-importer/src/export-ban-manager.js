@@ -1,7 +1,6 @@
-import { sequelize } from 'scbl-lib/db';
 import { membershipForPlayers } from 'scbl-lib/db/export-membership';
 import { ExportBan, ExportBanList, SteamUser } from 'scbl-lib/db/models';
-import { Op, Transaction } from 'scbl-lib/db/sequelize';
+import { Op } from 'scbl-lib/db/sequelize';
 import { Logger } from 'scbl-lib/utils';
 
 import { retryOperation } from './apply-list.js';
@@ -69,14 +68,25 @@ function findChanges(generatedBans, exportBans, listTypes) {
   return changes;
 }
 
-// A batch's statements lock the players and bans they read or write. A bot command that deletes ban
-// lists' bans at the same time, e.g. /banlist remove, which does not wait for the importer, locks
-// some of the same rows in another order, so MySQL may end a statement of the batch in a deadlock,
-// which rolls back its transaction, or end one that waited too long for a lock. The statement, or
-// the transaction it was in, is then run again as a whole after 5 seconds, up to 5 times in all, as
-// the import's batches are (see retryOperation), never a statement of a transaction MySQL rolled
-// back. Each can be run again: the read of the export bans the players qualify for writes nothing,
-// and each write changes only the export bans that are still as the batch read them.
+// A batch's writes lock the rows they read or write, and the rows those point to. A bot command
+// that deletes ban lists' bans at the same time, e.g. /banlist remove, which does not wait for the
+// importer, locks some of the same rows in another order, so MySQL may end a write of the batch in
+// a deadlock, which rolls it back, or end one that waited too long for a lock. The write is then
+// run again after 5 seconds, up to 5 times in all, as the import's batches are (see
+// retryOperation). Each can be run again, as each changes only the export bans that are still as
+// the batch read them.
+//
+// The read of the export bans the players qualify for is one statement outside any transaction, so
+// it reads the bans, lists and configs as they were committed when it started, and neither locks
+// them nor waits for a lock. A change not yet committed then, e.g. a bot command's deletion of a
+// ban list's bans, counts for the batch's players from the next run, as one committed just after
+// the read always has. It used to run in a SERIALIZABLE transaction of its own, which locked every
+// row it read until the transaction ended, and waited for the rows others were writing. The locks
+// did not protect the batch's writes, which came after the transaction ended. The waits made the
+// read see changes committed while it waited, which now count from the next run. And the locks
+// made website and bot changes to those rows wait for the read, or end in a deadlock with it. The
+// read writes nothing, so it can be run again, as the writes are, when the database could not be
+// reached, e.g. after a lost connection.
 
 // Write the items in statements of at most MAX_ROWS_PER_WRITE, and make none when there are none.
 // Each statement runs on its own, and is run again when it ends in a deadlock or a lock wait
@@ -141,19 +151,12 @@ export default class ExportBanManager {
         } remaining)... Batch time: ${((Date.now() - currentRunTime) / 1000).toFixed(2)}s`
       );
 
-      // Generate the export bans, by the rule in scbl-lib/db/export-membership.js. A deadlock rolls
-      // back the whole transaction, so the transaction is what is run again (see inStatements).
+      // Generate the export bans, by the rule in scbl-lib/db/export-membership.js, with one
+      // statement outside any transaction (see the comment above inStatements).
       const generatedBans = await retryOperation(() =>
-        sequelize.transaction(
-          {
-            isolationLevel: Transaction.ISOLATION_LEVELS.SERIALIZABLE
-          },
-          async (t) => {
-            return membershipForPlayers(
-              batch.map((steamUser) => steamUser.id),
-              { transaction: t, excludedBanLists }
-            );
-          }
+        membershipForPlayers(
+          batch.map((steamUser) => steamUser.id),
+          { transaction: null, excludedBanLists }
         )
       );
 
