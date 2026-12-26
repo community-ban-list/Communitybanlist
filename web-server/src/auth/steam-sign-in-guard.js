@@ -13,10 +13,9 @@ const STEAM_OP_ENDPOINT = 'https://steamcommunity.com/openid/login';
 const STEAM_IDENTITY = /^https:\/\/steamcommunity\.com\/openid\/id\/[0-9]{17}$/;
 const OPENID_2_NAMESPACE = 'http://specs.openid.net/auth/2.0';
 
-// A Steam answer carries about ten OpenID fields. Capping how many parts the query has keeps Koa and
-// the OpenID library reading the same values, and keeps each in-progress sign-in holding only a
-// little state. Empty parts count too: Koa skips them, but the OpenID library's parser counts them
-// towards its own limit.
+// A Steam answer carries about ten OpenID fields. Capping how many parts the query has keeps each
+// in-progress sign-in holding only a little state. Empty parts count too, though Koa and the OpenID
+// library both skip them.
 const MAX_ANSWER_FIELDS = 20;
 
 // How long to wait for Steam before answering the visitor anyway, so a slow Steam never leaves a
@@ -86,7 +85,10 @@ function isOpenID2Nonce(nonce) {
 
 // Run the rest of the sign-in, but not for longer than the deadline: if Steam has not answered by
 // then, answer the visitor now. The sign-in may still finish in the background; the race below
-// still handles its outcome then, so a late failure is not left to surface on its own.
+// still handles its outcome then, so a late failure is not left to surface on its own. The OpenID
+// library's part of it ends after about a minute at most: the library ends each of its requests
+// after 30 seconds, and makes at most two in a row unless Steam's answers point elsewhere (see
+// test/openid-library.js).
 function runWithinDeadline(ctx, next) {
   let timer;
   const deadline = new Promise((resolve) => {

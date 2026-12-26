@@ -39,5 +39,8 @@
     "neostandard": "^0.13.0",
     "nodemon": "^3.1.14",
     "prettier": "^3.9.9"
+  },
+  "resolutions": {
+    "openid": "2.0.26"
   }
 }

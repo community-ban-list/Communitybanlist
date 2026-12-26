@@ -51,7 +51,8 @@ const installedBy = {
   // code: the BattleMetrics and Steam clients' axios and the logger's Bottleneck.
   axios: 'scbl-lib',
   bottleneck: 'scbl-lib',
-  // The OpenID library that passport-steam loads, whose requests the sign-in tests replace.
+  // The OpenID library that passport-steam loads, whose requests the sign-in tests replace, and
+  // which openid-library.js checks.
   openid: 'passport-steam'
 };
 for (const [name, owner] of Object.entries(installedBy))
