@@ -41,10 +41,15 @@ const EXPIRED = 'B.expired';
 const COUNTED = '(EBL.maxBanAge = 0 OR EBL.maxBanAge >= DATEDIFF(NOW(), B.created))';
 // Whether a ban's player can be on a list at all, by their ID.
 const EXPORTABLE = steamIDSQL('B.steamUser');
+// The points a ban on a ban list scores on a list: those of the list's config for that ban list,
+// or the list's default where it has none or the config's value is NULL.
+const CONFIG_ACTIVE_POINTS = 'IFNULL(EBLC.activePoints, EBL.defaultActivePoints)';
+const CONFIG_EXPIRED_POINTS = 'IFNULL(EBLC.expiredPoints, EBL.defaultExpiredPoints)';
 // A player's points from one ban list: its active points once, if any of their bans there has not
-// expired, and its expired points for each one that has.
-const ACTIVE_POINTS = `MAX(IF(${EXPIRED}, 0, IFNULL(EBLC.activePoints, EBL.defaultActivePoints)))`;
-const EXPIRED_POINTS = `SUM(IF(${EXPIRED}, IFNULL(EBLC.expiredPoints, EBL.defaultExpiredPoints), 0))`;
+// expired, and its expired points for each one that has. A ban joins every config the list has for
+// its ban list, so with several the largest active points count, and each one's expired points.
+const ACTIVE_POINTS = `MAX(IF(${EXPIRED}, 0, ${CONFIG_ACTIVE_POINTS}))`;
+const EXPIRED_POINTS = `SUM(IF(${EXPIRED}, ${CONFIG_EXPIRED_POINTS}, 0))`;
 // Whether a player's points from every ban list reach the threshold.
 const QUALIFIES = 'SUM(activePoints) + SUM(expiredPoints) >= MAX(threshold)';
 
@@ -70,41 +75,95 @@ function andNotExcluded(excludedBanLists) {
 }
 
 // How the importer's statement joins the configs, as optimizer hints. Left to itself, MySQL looks
-// up a list's configs by the list, for each ban and list, and keeps those for the ban's ban list:
-// about 120,000 reads for a batch of 250 production players, more than half the statement's time.
+// up a list's configs by the list, for each ban and list it works out, and keeps those for the
+// ban's ban list: 20,000 to 25,000 reads for a batch of 250 players on a copy shaped like
+// production, where the statement works out one list of each group (see LIST_GROUPS).
 // NO_INDEX(EBLC) makes it read the configs once instead, and join them by list and ban list in a
-// hash table, which finds the same rows in about half the time. BNL(EBLC) keeps that hash join
+// hash table, which finds the same rows in a little over half the time. BNL(EBLC) keeps that hash join
 // when the server's block_nested_loop switch is off, with which NO_INDEX alone would read every
 // config for each ban and list, more than ten times slower than without the hints.
 const CONFIG_JOIN_HINTS = '/*+ NO_INDEX(EBLC) BNL(EBLC) */';
 
+// Lists that score every player alike, which the importer's statement groups, so it works out who
+// is on each group once rather than on every list: production's 170 lists make 59 groups.
+// - ListConfigs: each list's configs for each ban list, combined as the rule combines them. A ban
+//   joins every config its list has for its ban list, so several score as one config would with
+//   the largest of their active points and the sum of their expired points, each the list's
+//   default where a config's is NULL (see ACTIVE_POINTS and EXPIRED_POINTS).
+// - A list whose combined configs all equal its defaults scores as it would with no configs, as
+//   most lists do. A list with a combined config that differs is never grouped with another. The
+//   points are compared with <=>, so a NULL default matches only NULL points.
+// - ListGroups: lists with the same SCORING_FIELDS, NULL matching NULL, that are not kept apart by
+//   their configs score alike. Each list is given the lowest ID among them, its representative,
+//   whose players are worked out and given to every list of the group. The representative's own
+//   configs, if it has any, equal its defaults.
+// The groups are made from the lists and configs the statement reads, so a change to them counts
+// from the next batch, as it does without groups.
+const LIST_GROUPS = `
+  ListConfigs AS (
+    SELECT
+      EBLC.exportBanList AS exportBanList,
+      MAX(${CONFIG_ACTIVE_POINTS}) AS activePoints,
+      SUM(${CONFIG_EXPIRED_POINTS}) AS expiredPoints
+    FROM ExportBanListConfigs EBLC
+    JOIN ExportBanLists EBL ON EBL.id = EBLC.exportBanList
+    GROUP BY EBLC.exportBanList, EBLC.banList
+  ),
+  ListGroups AS (
+    SELECT
+      EBL.id AS exportBanList,
+      MIN(EBL.id) OVER (
+        PARTITION BY
+          IF(
+            EXISTS (
+              SELECT 1 FROM ListConfigs LC
+              WHERE LC.exportBanList = EBL.id
+                AND NOT (
+                  LC.activePoints <=> EBL.defaultActivePoints
+                  AND LC.expiredPoints <=> EBL.defaultExpiredPoints
+                )
+            ),
+            EBL.id,
+            NULL
+          ),
+          ${SCORING_FIELDS.map((field) => `EBL.${field}`).join(', ')}
+      ) AS representative
+    FROM ExportBanLists EBL
+  )
+`;
+
 // The export bans that the players with these Steam IDs qualify for, on every export ban list, as
 // new ExportBans rows: [{ id, status, steamUser, exportBanList }], leaving out the bans of the ban
-// lists with the IDs in excludedBanLists. The caller chooses the transaction it runs in.
+// lists with the IDs in excludedBanLists. Who is on each group of lists that score alike is worked
+// out once (see LIST_GROUPS). The caller chooses the transaction it runs in, if any.
 export function membershipForPlayers(steamUserIDs, { transaction, excludedBanLists }) {
   const notExcluded = andNotExcluded(excludedBanLists);
   return sequelize.query(
     `
+      WITH ${LIST_GROUPS}
       SELECT
-        CONCAT(steamUser, ",", exportBanList) AS "id",
+        CONCAT(M.steamUser, ",", LG.exportBanList) AS "id",
         "TO_BE_CREATED" AS "status",
-        steamUser,
-        exportBanList
+        M.steamUser AS "steamUser",
+        LG.exportBanList AS "exportBanList"
       FROM (
-        SELECT ${CONFIG_JOIN_HINTS}
-          EBL.id AS "exportBanList",
-          B.steamUser AS "steamUser",
-          EBL.threshold AS "threshold",
-          ${ACTIVE_POINTS} AS "activePoints",
-          ${EXPIRED_POINTS} AS "expiredPoints"
-        FROM Bans B
-        CROSS JOIN ExportBanLists EBL
-        LEFT JOIN ExportBanListConfigs EBLC ON EBL.id = EBLC.exportBanList AND B.banList = EBLC.banList
-        WHERE ${COUNTED} AND ${EXPORTABLE} AND B.steamUser IN (?)${notExcluded}
-        GROUP BY EBL.id, B.steamUser, B.banList
-      ) A
-      GROUP BY exportBanList, steamUser
-      HAVING ${QUALIFIES}
+        SELECT steamUser, exportBanList FROM (
+          SELECT ${CONFIG_JOIN_HINTS}
+            EBL.id AS "exportBanList",
+            B.steamUser AS "steamUser",
+            EBL.threshold AS "threshold",
+            ${ACTIVE_POINTS} AS "activePoints",
+            ${EXPIRED_POINTS} AS "expiredPoints"
+          FROM Bans B
+          JOIN ExportBanLists EBL ON EBL.id IN (SELECT representative FROM ListGroups)
+          LEFT JOIN ExportBanListConfigs EBLC ON EBL.id = EBLC.exportBanList AND B.banList = EBLC.banList
+          WHERE ${COUNTED} AND ${EXPORTABLE} AND B.steamUser IN (?)${notExcluded}
+          GROUP BY EBL.id, B.steamUser, B.banList
+        ) A
+        GROUP BY exportBanList, steamUser
+        HAVING ${QUALIFIES}
+      ) M
+      JOIN ListGroups LG ON LG.representative = M.exportBanList
     `,
     {
       type: QueryTypes.SELECT,
