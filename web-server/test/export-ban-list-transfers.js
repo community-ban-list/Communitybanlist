@@ -795,9 +795,8 @@ async function removal(db, checked) {
   assert.deepStrictEqual(db.rows.ExportBanList, []);
 }
 
-// 11. A change whose transaction MySQL ends in a deadlock, as it can with the ban importer's export
-// step, which reads every list, or with other users creating their first lists at the same moment,
-// is made again, up to 4 times in all, and saved once.
+// 11. A change whose transaction MySQL ends in a deadlock, as it can with other users creating
+// their first lists at the same moment, is made again, up to 4 times in all, and saved once.
 {
   const { db, posted, Mutation } = await mutations();
   db.rows.ExportBanList.push(list(5, 'A'));

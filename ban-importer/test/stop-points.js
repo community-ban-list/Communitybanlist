@@ -1229,11 +1229,6 @@ for (const [lock, mismatched, writes] of [
     exportBanList: list
   });
   const manager = await load('../src/export-ban-manager.js', {
-    'scbl-lib/db': {
-      sequelize: {
-        transaction: async (options, work) => work({})
-      }
-    },
     'scbl-lib/db/export-membership': {
       membershipForPlayers: async () => {
         events.push('generate');
@@ -1273,8 +1268,7 @@ for (const [lock, mismatched, writes] of [
       }
     },
     'scbl-lib/db/sequelize': {
-      Op: { in: 'in', notIn: 'notIn', not: 'not', ne: 'ne', or: 'or' },
-      Transaction: { ISOLATION_LEVELS: { SERIALIZABLE: 'SERIALIZABLE' } }
+      Op: { in: 'in', notIn: 'notIn', not: 'not', ne: 'ne', or: 'or' }
     },
     'scbl-lib/utils': { Logger },
     './apply-list.js': { retryOperation: (operation) => operation() }

@@ -383,19 +383,28 @@ class ExportBanList extends Sequelize.Model {
   //   (isBeingDeleted). The website deletes the row only while its user still owns the list, and the
   //   bot reads the list a last time with its row locked once it holds the lock (changeSince).
   // The transactions are short: nothing in them waits for BattleMetrics, Discord or a count of
-  // players. They can wait for a statement of the ban importer's export step, which reads every
-  // list, for as long as the statement runs. Creating a list, and giving one to a user, can also
-  // wait for the importer's recalculation of every player's reputation, but do so before they lock
-  // any list (see lockListsOf).
+  // players. They can wait for a statement of the ban importer's export step, for as long as the
+  // statement runs: one that adds export bans share-locks, through its foreign key checks, the row
+  // of each list it adds export bans to, or for a list deleted since the batch's read the gap where
+  // it was, and a list's deletion, which deletes the list's export bans with it, also waits for one
+  // that changes or deletes them, or finds them already there. Creating a list, and giving one to a
+  // user, can also wait for the importer's statements that lock Steam users, its recalculation of
+  // every player's reputation and the export step's stamp of each batch's players, but do so before
+  // they lock any list (see lockListsOf).
 
   // Run work(transaction) in a transaction. MySQL ends a transaction in a deadlock, rolling all of
   // it back, when it and another each wait for a lock the other holds, and lets the other go
   // ahead. These transactions can meet in one:
-  // - a transfer and the ban importer's export step: the transfer locks the new owner's lists
-  //   before the list it gives them, while the export step reads every list in ID order;
-  // - a change saved on the website, such as a config added or deleted, and the export step, which
-  //   reads every list and config: the change locks its list before it writes the list's configs,
-  //   while the export step can lock the configs it has read and then wait for the list;
+  // - a statement of the ban importer's export step that adds export bans, and a transfer or a
+  //   list's creation: the statement share-locks the lists of the export bans it adds, in the order
+  //   it adds them, and for a list deleted since the batch's read the gap where it was, while the
+  //   transfer locks the new owner's lists before the list it gives them, and the creation locks
+  //   the user's lists in ID order before it adds the new list at the end of the lists' index,
+  //   which is in that gap when the list deleted had the highest ID;
+  // - a list's deletion and a statement of the ban importer's export step that deletes the list's
+  //   export bans, or that tries to add export bans to it, some or all of which are already there,
+  //   when both reach the same export bans at once, as they take their locks on them, and on the
+  //   list, in other orders;
   // - a list created for a user with none and a list given to them at the same moment, as both
   //   lock the gap between other users' lists in the index on the owner where the user's lists
   //   would go (see lockListsOf), and then add a list to it;

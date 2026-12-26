@@ -89,20 +89,6 @@ function checkBatch(ids) {
     );
 }
 
-// A transaction is open while its work runs, and ends when the work has finished.
-const sequelize = {
-  async transaction(options, work) {
-    const transaction = { isolationLevel: options.isolationLevel, open: true };
-    events.push(`BEGIN ${transaction.isolationLevel}`);
-    try {
-      return await work(transaction);
-    } finally {
-      transaction.open = false;
-      events.push('COMMIT');
-    }
-  }
-};
-
 // The paused ban lists as the run saw them (see paused-lists.js), which the step reads once, given
 // when the run started, and leaves out of every batch alike.
 let excluded = [];
@@ -110,13 +96,12 @@ const pausedReads = [];
 const excludedGiven = [];
 
 // The statement that says which export bans the batch's players qualify for, which scbl-lib holds.
-// It runs on its own, in a SERIALIZABLE transaction that is still open when it is made, leaving
-// out the bans of the paused lists.
+// It runs on its own, outside any transaction, so it locks nothing it reads, leaving out the bans
+// of the paused lists. The manager has no way to start a transaction: it is given no sequelize.
 async function membershipForPlayers(steamUserIDs, { transaction, excludedBanLists, ...rest }) {
   assert.deepStrictEqual(rest, {});
   excludedGiven.push([...excludedBanLists]);
-  assert.strictEqual(transaction.isolationLevel, 'SERIALIZABLE');
-  assert.strictEqual(transaction.open, true);
+  assert.strictEqual(transaction, null);
   batch = [...steamUserIDs];
   events.push(`GENERATE for ${batch.join(' ')}`);
   return batch.flatMap((steamUser) =>
@@ -182,7 +167,6 @@ const ExportBan = {
 };
 
 const dependencies = {
-  'scbl-lib/db': { sequelize },
   'scbl-lib/db/export-membership': { membershipForPlayers },
   'scbl-lib/db/models': {
     ExportBan,
@@ -219,10 +203,7 @@ const dependencies = {
       }
     }
   },
-  'scbl-lib/db/sequelize': {
-    Op,
-    Transaction: { ISOLATION_LEVELS: { SERIALIZABLE: 'SERIALIZABLE' } }
-  },
+  'scbl-lib/db/sequelize': { Op },
   'scbl-lib/utils': {
     // The manager no longer posts a progress bar, as the run's status shows how far it has got, so
     // the logger has none to give it.
@@ -382,11 +363,9 @@ assert.deepStrictEqual(events, [
   'LOG Fetched 2 Steam users to update. Took X.XXs',
   'SELECT id, type FROM ExportBanLists',
   "LOG Updating batch of 2 Steam users' export bans (0 remaining)... Batch time: X.XXs",
-  // Which export bans the batch's players qualify for is worked out in a transaction of its own,
-  // which ends before the batch's export bans are read and written.
-  'BEGIN SERIALIZABLE',
+  // Which export bans the batch's players qualify for is worked out by one statement outside any
+  // transaction, before the batch's export bans are read and written.
   'GENERATE for A B',
-  'COMMIT',
   'LOG Saving 9 export bans... Batch time: X.XXs',
   // The batch's export bans are read once, by player.
   'SELECT WHERE steamUser IN (A B)',
@@ -549,9 +528,7 @@ assert.deepStrictEqual(
   events.filter((event) => !event.startsWith('LOG ')),
   [
     'SELECT id, type FROM ExportBanLists',
-    'BEGIN SERIALIZABLE',
     'GENERATE for A B C',
-    'COMMIT',
     'SELECT WHERE steamUser IN (A B C)',
     'STAMP A B C'
   ]
@@ -600,19 +577,15 @@ for (const type of ['battlemetrics', 'remote']) {
     [3, 3, 'players']
   ]);
   assert.deepStrictEqual({ ...counts }, { players: 3 });
-  // Each batch works out its export bans in a transaction of its own.
+  // Each batch works out its export bans with a statement of its own.
   assert.deepStrictEqual(
-    events.filter((event) => /^(SELECT|BEGIN|GENERATE|COMMIT|STAMP)/.test(event)),
+    events.filter((event) => /^(SELECT|GENERATE|STAMP)/.test(event)),
     [
       'SELECT id, type FROM ExportBanLists',
-      'BEGIN SERIALIZABLE',
       'GENERATE for A B',
-      'COMMIT',
       'SELECT WHERE steamUser IN (A B)',
       'STAMP A B',
-      'BEGIN SERIALIZABLE',
       'GENERATE for C',
-      'COMMIT',
       'SELECT WHERE steamUser IN (C)',
       'STAMP C'
     ]

@@ -191,9 +191,8 @@ function qualifyingPlayers(settings, configs, timeLimit, excludedBanLists) {
 // - transaction, if given, is a REPEATABLE READ transaction to count in, on the connection it
 //   holds, whichever pool that is from, so counts in it all read the same snapshot of the bans.
 // The count is one statement, outside any transaction unless one is given, so it reads a
-// consistent snapshot and takes no locks: in the importer's SERIALIZABLE transaction it would lock
-// every ban it reads. Errors, such as MySQL's ER_QUERY_TIMEOUT when the time limit is reached, are
-// passed on as Sequelize gives them.
+// consistent snapshot and takes no locks. Errors, such as MySQL's ER_QUERY_TIMEOUT when the time
+// limit is reached, are passed on as Sequelize gives them.
 export async function countMembers(
   settings,
   configs,

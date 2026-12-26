@@ -131,12 +131,13 @@ assert.deepStrictEqual(copy(SCORING_FIELDS), [
 ]);
 
 // The importer's statement gives the export bans a batch of players qualifies for, on every list,
-// in the transaction the importer gives it, and its rows are returned as Sequelize gives them.
+// in the transaction it is given, and its rows are returned as Sequelize gives them. The importer
+// gives it none (null), so it runs on its own and locks nothing it reads.
 const generated = [
   { id: '76561198000000001,7', status: 'TO_BE_CREATED', steamUser: '76561198000000001' }
 ];
 answer = () => generated;
-const transaction = { isolationLevel: 'SERIALIZABLE' };
+const transaction = { id: 'a transaction' };
 assert.strictEqual(
   await membershipForPlayers(['76561198000000001', '76561198000000002'], {
     transaction,
@@ -159,6 +160,14 @@ assert.deepStrictEqual(copy(membership.options.replacements), [
   ['76561198000000001', '76561198000000002']
 ]);
 assert.strictEqual(placeholders(membership.sql), 1);
+// With no transaction, it runs on its own, and the statement is the same.
+queries.length = 0;
+await membershipForPlayers(['76561198000000001', '76561198000000002'], {
+  transaction: null,
+  excludedBanLists: []
+});
+assert.strictEqual(queries[0].options.transaction, null);
+assert.strictEqual(queries[0].sql, membership.sql);
 
 // No paused ban list is left out of any of these, which is given as [].
 const NONE = { excludedBanLists: [] };
