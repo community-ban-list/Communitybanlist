@@ -2,7 +2,8 @@ import assert from 'assert';
 import { readFile } from 'fs/promises';
 import vm from 'vm';
 
-// Exercise how ExportBanManager.updateExportBans brings each batch's export bans up to date,
+// Exercise how ExportBanManager.updateExportBans brings each batch's export bans up to date, in runs
+// that recalculate every player (export-recalculation.js checks which players each run takes),
 // without a database: the ExportBans table is a Map, which the stand-ins for Sequelize's findAll,
 // bulkCreate, update and destroy read and change as MySQL would. Every statement is recorded,
 // written out as SQL, in order with the log lines, so the checks say which statements are made,
@@ -37,7 +38,7 @@ let afterRead = () => {};
 // The players of the batch being updated.
 let batch = [];
 // When each player's export bans were last recalculated after being queued (lastRefreshedExport):
-// null while they are queued, 'earlier' or 'now'.
+// null while they are queued, 'claimed', 'earlier' or 'now'.
 const refreshed = new Map();
 let listTypeReads = 0;
 
@@ -117,7 +118,13 @@ async function membershipForPlayers(steamUserIDs, { transaction, excludedBanList
 const ExportBan = {
   async findAll({ attributes, where: conditions, raw, ...rest }) {
     assert.deepStrictEqual(rest, {});
-    assert.deepStrictEqual(copy(attributes), ['id', 'exportBanList', 'status', 'battlemetricsID']);
+    assert.deepStrictEqual(copy(attributes), [
+      'id',
+      'steamUser',
+      'exportBanList',
+      'status',
+      'battlemetricsID'
+    ]);
     assert.strictEqual(raw, true);
     events.push(`SELECT WHERE ${where(conditions)}`);
     const rows = [...table.values()]
@@ -180,26 +187,8 @@ const dependencies = {
     },
     SteamUser: {
       async findAll(options) {
-        assert.deepStrictEqual(copy(options), { attributes: ['id'] });
+        assert.deepStrictEqual(copy(options), { attributes: ['id'], raw: true });
         return players.map((id) => ({ id }));
-      },
-      // The batch's queued players are stamped as recalculated, and only those.
-      async update(values, { where: conditions, ...rest }) {
-        assert.deepStrictEqual(rest, {});
-        assert.deepStrictEqual(Object.keys(values), ['lastRefreshedExport']);
-        // The stamp is the current time: writing NULL, say, would leave the players queued.
-        assert.strictEqual(typeof values.lastRefreshedExport, 'number');
-        assert.ok(Math.abs(Date.now() - values.lastRefreshedExport) < 60 * 1000);
-        assert.deepStrictEqual(copy(conditions.id[Op.in]), copy(batch));
-        assert.strictEqual(
-          where(conditions),
-          `id IN (${batch.join(' ')}) AND lastRefreshedExport IS NULL`
-        );
-        const stamped = batch.filter((id) =>
-          matches({ id, lastRefreshedExport: refreshed.get(id) }, conditions)
-        );
-        for (const id of stamped) refreshed.set(id, 'now');
-        events.push(`STAMP ${stamped.join(' ') || '(none)'}`);
       }
     }
   },
@@ -217,6 +206,38 @@ const dependencies = {
   },
   // The batch's statements are run again after a deadlock, which lock-retries.js checks.
   './apply-list.js': { retryOperation: (operation) => operation() },
+  // The setting is not given, so every run recalculates every player.
+  './ban-list-sync.js': { unquote: (value) => value ?? '' },
+  // Every run finds something changed that can change any player's export bans.
+  './export-inputs.js': {
+    readLastFull: async () => ({ inputs: 'before', startedAt: 0 }),
+    readInputs: async () => 'now',
+    changedInputs: () => ['a change'],
+    unchangedInputs: (before) => before,
+    savePending: async () => {},
+    saveFull: async () => {}
+  },
+  // The batch's queued players are claimed before their bans are read, and taken off the queue once
+  // its export bans are written, and only those. The manager gives no others.
+  './reputation-check.js': { dueAt: () => 0 },
+  './export-queue.js': {
+    readQueued: async () => players.filter((id) => refreshed.get(id) === null),
+    readQueuedOf: () => assert.fail('the step looked for missed players'),
+    async claimQueued(ids) {
+      for (const id of ids) {
+        assert.strictEqual(refreshed.get(id), null);
+        refreshed.set(id, 'claimed');
+      }
+      events.push(`CLAIM ${ids.join(' ') || '(none)'}`);
+    },
+    async releaseClaimed(ids) {
+      for (const id of ids) {
+        assert.strictEqual(refreshed.get(id), 'claimed');
+        refreshed.set(id, 'now');
+      }
+      events.push(`RELEASE ${ids.join(' ') || '(none)'}`);
+    }
+  },
   './paused-lists.js': {
     default: async (settings) => {
       pausedReads.push({ ...settings });
@@ -360,11 +381,13 @@ await ExportBanManager.updateExportBans();
 
 assert.deepStrictEqual(events, [
   'LOG Fetching Steam users to update...',
-  'LOG Fetched 2 Steam users to update. Took X.XXs',
+  'LOG Fetched 2 Steam users to update, all of them (a change), 2 queued. Took X.XXs',
   'SELECT id, type FROM ExportBanLists',
   "LOG Updating batch of 2 Steam users' export bans (0 remaining)... Batch time: X.XXs",
   // Which export bans the batch's players qualify for is worked out by one statement outside any
-  // transaction, before the batch's export bans are read and written.
+  // transaction, before the batch's export bans are read and written. Its queued players are
+  // claimed first, and released last.
+  'CLAIM A B',
   'GENERATE for A B',
   'LOG Saving 9 export bans... Batch time: X.XXs',
   // The batch's export bans are read once, by player.
@@ -384,7 +407,7 @@ assert.deepStrictEqual(events, [
   "UPDATE SET status = 'TO_BE_DELETED' (silent) WHERE id IN (B,3 B,4) AND status = 'TO_BE_CREATED' AND battlemetricsID IS NOT NULL",
   "DELETE WHERE id IN (B,2 B,6) AND status = 'TO_BE_CREATED' AND battlemetricsID IS NULL",
   'LOG Step Delete bans that have not yet been created done. Batch time: X.XXs',
-  'STAMP A B',
+  'RELEASE A B',
   'LOG Finished Updating batch. (0 remaining) Overall batch time: X.XXs',
   'LOG Finished updating ExportBans. Took X.XXs'
 ]);
@@ -528,9 +551,10 @@ assert.deepStrictEqual(
   events.filter((event) => !event.startsWith('LOG ')),
   [
     'SELECT id, type FROM ExportBanLists',
+    'CLAIM A B C',
     'GENERATE for A B C',
     'SELECT WHERE steamUser IN (A B C)',
-    'STAMP A B C'
+    'RELEASE A B C'
   ]
 );
 assert.deepStrictEqual([...table.values()], before);
@@ -576,18 +600,23 @@ for (const type of ['battlemetrics', 'remote']) {
     [2, 3, 'players'],
     [3, 3, 'players']
   ]);
-  assert.deepStrictEqual({ ...counts }, { players: 3 });
+  assert.deepStrictEqual(
+    { ...counts },
+    { players: 3, mode: 'full', reason: 'a change', queued: 3, changed: 2, missed: null }
+  );
   // Each batch works out its export bans with a statement of its own.
   assert.deepStrictEqual(
-    events.filter((event) => /^(SELECT|GENERATE|STAMP)/.test(event)),
+    events.filter((event) => /^(SELECT|GENERATE|CLAIM|RELEASE)/.test(event)),
     [
       'SELECT id, type FROM ExportBanLists',
+      'CLAIM A B',
       'GENERATE for A B',
       'SELECT WHERE steamUser IN (A B)',
-      'STAMP A B',
+      'RELEASE A B',
+      'CLAIM C',
       'GENERATE for C',
       'SELECT WHERE steamUser IN (C)',
-      'STAMP C'
+      'RELEASE C'
     ]
   );
   const outcome = type === 'battlemetrics' ? 'TO_BE_CREATED' : 'CREATED';
@@ -695,11 +724,10 @@ assert.strictEqual(table.size, 7505);
   excluded = [];
 }
 
-// Every player's export bans are recalculated each run, but only the players queued for it are
-// stamped as recalculated: here A and C. B, whose last recalculation was earlier, is not stamped,
-// as rewriting every player's row each run made most of the database's writes to disk, though its
-// export ban is still queued for deletion, as it no longer qualifies. A batch with none queued
-// stamps none.
+// Every player's export bans are recalculated here, but only the players queued for it are marked as
+// recalculated: here A and C. B, whose last recalculation was earlier, is not, as rewriting every
+// player's row each run made most of the database's writes to disk, though its export ban is still
+// queued for deletion, as it no longer qualifies. A batch with none queued marks none.
 setUp({
   types: { 10: 'remote' },
   steamUsers: ['A', 'B', 'C', 'D'],
@@ -709,8 +737,8 @@ setUp({
 });
 await InSmallBatches.updateExportBans();
 assert.deepStrictEqual(
-  events.filter((event) => /^(GENERATE|STAMP)/.test(event)),
-  ['GENERATE for A B', 'STAMP A', 'GENERATE for C D', 'STAMP C']
+  events.filter((event) => /^(GENERATE|CLAIM|RELEASE)/.test(event)),
+  ['CLAIM A', 'GENERATE for A B', 'RELEASE A', 'CLAIM C', 'GENERATE for C D', 'RELEASE C']
 );
 assert.deepStrictEqual(Object.fromEntries(refreshed), {
   A: 'now',
@@ -731,11 +759,11 @@ setUp({
 });
 await InSmallBatches.updateExportBans();
 assert.deepStrictEqual(
-  events.filter((event) => /^(GENERATE|STAMP)/.test(event)),
-  ['GENERATE for A B', 'STAMP (none)']
+  events.filter((event) => /^(GENERATE|CLAIM|RELEASE)/.test(event)),
+  ['CLAIM (none)', 'GENERATE for A B', 'RELEASE (none)']
 );
 assert.deepStrictEqual(Object.fromEntries(refreshed), { A: 'earlier', B: 'earlier' });
 
 console.log(
-  'Export ban manager checks passed: one read a batch, every transition by ID with its conditions, no writes when nothing changes, paused lists read once a run and left out of every batch, and only queued players stamped as recalculated.'
+  'Export ban manager checks passed: one read a batch, every transition by ID with its conditions, no writes when nothing changes, paused lists read once a run and left out of every batch, and only queued players claimed and marked as recalculated.'
 );

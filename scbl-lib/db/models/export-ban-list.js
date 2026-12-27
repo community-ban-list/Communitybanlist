@@ -389,8 +389,8 @@ class ExportBanList extends Sequelize.Model {
   // it was, and a list's deletion, which deletes the list's export bans with it, also waits for one
   // that changes or deletes them, or finds them already there. Creating a list, and giving one to a
   // user, can also wait for the importer's statements that lock Steam users, its recalculation of
-  // every player's reputation and the export step's stamp of each batch's players, but do so before
-  // they lock any list (see lockListsOf).
+  // every player's reputation and the export step's claim and release of each batch's queued
+  // players, but do so before they lock any list (see lockListsOf).
 
   // Run work(transaction) in a transaction. MySQL ends a transaction in a deadlock, rolling all of
   // it back, when it and another each wait for a lock the other holds, and lets the other go
@@ -405,6 +405,9 @@ class ExportBanList extends Sequelize.Model {
   //   export bans, or that tries to add export bans to it, some or all of which are already there,
   //   when both reach the same export bans at once, as they take their locks on them, and on the
   //   list, in other orders;
+  // - a transfer and the ban importer's removal of a Discord webhook that Discord says no longer
+  //   exists, when several lists use it: the removal locks them in ID order, while the transfer
+  //   locks the new owner's lists before the list it gives them;
   // - a list created for a user with none and a list given to them at the same moment, as both
   //   lock the gap between other users' lists in the index on the owner where the user's lists
   //   would go (see lockListsOf), and then add a list to it;

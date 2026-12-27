@@ -527,6 +527,87 @@ for (const [name, counts, expected, progress] of [
     '0 of 300 updated, 1 not saved, 299 left for later runs'
   ],
   ['updateExportBans', { players: 1 }, '1 player'],
+  // In full mode the line is as before, but for players corrected that nothing had queued.
+  [
+    'updateExportBans',
+    {
+      players: 69100,
+      mode: 'full',
+      reason: 'a new day in UTC',
+      queued: 4,
+      changed: 9,
+      missed: null
+    },
+    '69,100 players'
+  ],
+  [
+    'updateExportBans',
+    { players: 69100, mode: 'full', reason: 'every run does', queued: 4, changed: 9, missed: 0 },
+    '69,100 players'
+  ],
+  [
+    'updateExportBans',
+    { players: 69100, mode: 'full', reason: 'every run does', queued: 4, changed: 9, missed: 2 },
+    '69,100 players; 2 had wrong export bans though nothing had queued them, now corrected'
+  ],
+  // In incremental mode it says whether only the queued players were taken, or why every one was.
+  [
+    'updateExportBans',
+    { players: 0, mode: 'incremental', reason: null, queued: 0, changed: 0, missed: null },
+    'no players were queued'
+  ],
+  [
+    'updateExportBans',
+    { players: 1, mode: 'incremental', reason: null, queued: 1, changed: 1, missed: null },
+    '1 queued player'
+  ],
+  [
+    'updateExportBans',
+    { players: 23, mode: 'incremental', reason: null, queued: 23, changed: 2, missed: null },
+    '23 queued players'
+  ],
+  [
+    'updateExportBans',
+    {
+      players: 69100,
+      mode: 'incremental',
+      reason: 'the hourly check',
+      queued: 0,
+      changed: 1,
+      missed: 1
+    },
+    '69,100 players (the hourly check); 1 had wrong export bans though nothing had queued them, now corrected'
+  ],
+  // One that stopped part-way says of how many, also from its counts alone when only the queued
+  // players were to be taken.
+  [
+    'updateExportBans',
+    { players: 500, mode: 'full', reason: 'every run does', queued: 4, changed: 2, missed: 2 },
+    '500 of 69,100 players; 2 had wrong export bans though nothing had queued them, now corrected',
+    { done: 500, total: 69100, unit: 'players' }
+  ],
+  [
+    'updateExportBans',
+    { players: 500, mode: 'incremental', reason: null, queued: 1200, changed: 2, missed: null },
+    '500 of 1,200 queued players',
+    { done: 500, total: 1200, unit: 'players' }
+  ],
+  [
+    'updateExportBans',
+    { players: 0, mode: 'incremental', reason: null, queued: 5, changed: 0, missed: null },
+    '0 of 5 queued players',
+    { done: 0, total: 5, unit: 'players' }
+  ],
+  [
+    'updateExportBans',
+    { players: 0, mode: 'incremental', reason: null, queued: 5, changed: 0, missed: null },
+    '0 of 5 queued players'
+  ],
+  [
+    'updateExportBans',
+    { players: 250, mode: 'full', reason: 'every run does', queued: 300, changed: 0, missed: 0 },
+    '250 players'
+  ],
   [
     'exportExportBans',
     { queued: 1200, created: 1000, deleted: 150, failed: 2 },

@@ -105,6 +105,10 @@ export default class Core {
   // transaction of its own, MySQL then rolls back that statement alone, and it is run again as a
   // whole after 5 seconds, up to 5 times in all, as the import's batches are (see retryOperation).
   // Each works its values out afresh from the bans, so running it again is safe.
+
+  // Clear the points of the players left with no bans, and queue them for a recalculation of their
+  // export bans (see export-queue.js), as the removal of their bans may not have, e.g. one made by
+  // hand in phpMyAdmin. As it takes only players who still have points, it queues each once.
   static async clearOrphanedUsers() {
     Logger.verbose('Core', 2, 'Clearing reputation points of orphaned Steam users...');
     const profileStartTime = Date.now();
@@ -112,7 +116,7 @@ export default class Core {
       sequelize.query(
         `UPDATE SteamUsers 
       SET 
-      reputationPoints = 0, reputationPointsMonthBefore = 0, lastRefreshedReputationPoints = now(), lastRefreshedReputationRank = now(), lastRefreshedExport = now() 
+      reputationPoints = 0, reputationPointsMonthBefore = 0, lastRefreshedReputationPoints = now(), lastRefreshedReputationRank = now(), lastRefreshedExport = NULL 
       WHERE 
       id IN (
         SELECT id FROM (
@@ -492,12 +496,28 @@ export default class Core {
     deletedWebhooks.add(discordWebhook);
 
     try {
-      // Matching on the webhook leaves lists alone whose owners have set a new one since the run
-      // started.
-      const [count] = await ExportBanList.update(
-        { discordWebhook: null },
-        { where: { discordWebhook } }
-      );
+      // The lists using the webhook are read first, which locks nothing, and then changed by ID. No
+      // index holds the webhook, so an update that looked for it itself would lock every export ban
+      // list, and keep them locked while it waited for one that something else is changing. The
+      // update matches on the webhook too, which leaves lists alone whose owners have set a new one
+      // since. One that ends in a deadlock, e.g. with a list given to another user, or a lock wait
+      // timeout, is made again after 5 seconds, with the read, up to 5 times in all, as the
+      // import's batches are (see retryOperation).
+      const count = await retryOperation(async () => {
+        const lists = await ExportBanList.findAll({
+          attributes: ['id'],
+          where: { discordWebhook },
+          raw: true
+        });
+        if (lists.length === 0) return 0;
+        const [changed] = await ExportBanList.update(
+          { discordWebhook: null },
+          { where: { id: { [Op.in]: lists.map(({ id }) => id) }, discordWebhook } }
+        );
+        return changed;
+      });
+      // An owner may have set a new webhook meanwhile, so there is none left to remove.
+      if (count === 0) return;
       const others =
         count > 1 ? ` and ${count - 1} other export ban list${count > 2 ? 's' : ''}` : '';
       Logger.verbose(

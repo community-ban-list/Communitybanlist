@@ -1,4 +1,5 @@
 import assert from 'assert';
+import { createHash } from 'crypto';
 import { readFile } from 'fs/promises';
 import vm from 'vm';
 
@@ -9,11 +10,14 @@ import describeError from '../../scbl-lib/utils/describe-error.js';
 // Check that the statements that recalculate players' reputation points, ranks and export bans are
 // run again when MySQL ends them in a deadlock or a lock wait timeout, as a bot command that
 // deletes ban lists' bans at the same time can make it, each statement on its own as a whole. The
-// read of the export bans players qualify for neither locks rows nor waits for a lock, so what it
-// is run again after is the database being out of reach, here a lost connection. Other errors are
-// not retried. There is no database: a stand-in records each statement and transaction, and fails
-// those a check names, as MySQL would, and the waits between attempts are skipped but recorded.
-// core.js and export-ban-manager.js are loaded with the real apply-list.js and run-control.js.
+// reads of the export recalculation, of the players, the lists' types, the export bans players
+// qualify for and those they have, neither lock rows nor wait for a lock, so what they are run
+// again after is the database being out of reach, here a lost connection. The removal of a Discord
+// webhook Discord says no longer exists, which can end in a deadlock with a list given to another
+// user, is run again too. Other errors are not retried. There is no database: a stand-in records
+// each statement and transaction, and fails those a check names, as MySQL would, and the waits
+// between attempts are skipped but recorded. core.js and export-ban-manager.js are loaded with the
+// real modules they import.
 
 // Stand-ins for Sequelize's errors, with MySQL's error number, as Sequelize gives it.
 class DatabaseError extends Error {
@@ -72,14 +76,30 @@ function send(kind, transaction = null) {
 const KINDS = [
   [/^UPDATE SteamUsers\s+SET\s+reputationPoints = 0/, 'orphans'],
   [/^UPDATE SteamUsers SU\s+LEFT JOIN/, 'points'],
-  [/^UPDATE SteamUsers su\s+JOIN \(\s+SELECT id, RANK\(\)/, 'ranks']
+  [/^UPDATE SteamUsers su\s+JOIN \(\s+SELECT id, RANK\(\)/, 'ranks'],
+  // Those of the export recalculation: the inputs it reads, and the queue.
+  [/^SELECT CURDATE\(\)/, 'day'],
+  [/^SELECT id FROM BanLists/, 'ban lists'],
+  [/^SELECT id, threshold, .* FROM ExportBanLists/, 'lists'],
+  [/^SELECT id, exportBanList, .* FROM ExportBanListConfigs/, 'configs'],
+  [/^SELECT id FROM SteamUsers WHERE id IN/, 'queued of'],
+  [/^SELECT id FROM SteamUsers/, 'queue'],
+  [/^UPDATE SteamUsers SET lastRefreshedExport = '1000/, 'claim'],
+  [/^UPDATE SteamUsers SET lastRefreshedExport = NOW/, 'release']
 ];
 let transactions = 0;
 const sequelize = {
   QueryTypes: { BULKUPDATE: 'BULKUPDATE', SELECT: 'SELECT' },
-  async query(sql, { transaction } = {}) {
+  async query(sql, { transaction, replacements } = {}) {
     const [, kind] = KINDS.find(([pattern]) => pattern.test(sql.trim())) ?? [null, 'other'];
+    // Players left with no bans are queued for a recalculation of their export bans, not marked as
+    // recalculated.
+    if (kind === 'orphans') assert.match(sql, /, lastRefreshedExport = NULL\s+WHERE/);
     send(kind, transaction);
+    if (kind === 'day') return [{ day: '2026-12-28' }];
+    if (kind === 'queue') return players.map((id) => ({ id }));
+    if (kind === 'release') released.push(...replacements[0]);
+    if (sql.startsWith('SELECT')) return [];
     return 7;
   },
   async transaction(options, work) {
@@ -120,7 +140,7 @@ const matches = (row, where) =>
 const table = new Map();
 let players = [];
 let qualifies = {};
-const stamped = [];
+const released = [];
 async function membershipForPlayers(steamUserIDs, { transaction }) {
   assert.strictEqual(transaction, null);
   send('generate', transaction);
@@ -161,21 +181,45 @@ const ExportBan = {
     for (const [id, row] of table) if (matches(row, where)) table.delete(id);
   }
 };
+// The export ban lists that had a webhook removed, by the webhook, as the removal named it.
+const removedWebhooks = [];
 const ExportBanList = {
-  async findAll() {
+  async findAll({ where }) {
+    if (where) {
+      // The lists that use a webhook: 3 and 5.
+      assert.deepStrictEqual(Object.keys(where), ['discordWebhook']);
+      send('webhook lists');
+      return [{ id: 3 }, { id: 5 }];
+    }
+    send('types');
     return [
       { id: 1, type: 'battlemetrics' },
       { id: 2, type: 'remote' }
     ];
+  },
+  async update(values, { where }) {
+    assert.deepStrictEqual({ ...values }, { discordWebhook: null });
+    // Only the lists read are changed, by ID, and only while they still use the webhook.
+    assert.deepStrictEqual([...where.id[Op.in]], [3, 5]);
+    send('webhook');
+    removedWebhooks.push(where.discordWebhook);
+    return [2];
   }
 };
 const SteamUser = {
   async findAll() {
+    send('players');
     return players.map((id) => ({ id }));
+  }
+};
+// The row the export recalculation keeps, which is not there, so every player is recalculated.
+const ImporterState = {
+  async findByPk() {
+    send('row');
+    return null;
   },
-  async update(values, { where }) {
-    send('stamp');
-    stamped.push(...where.id[Op.in]);
+  async upsert() {
+    send('save');
   }
 };
 
@@ -188,9 +232,12 @@ const stubs = {
     pausedSets: () => ({ suspended: [], excluded: [] })
   },
   'scbl-lib/db/excluded-ban-lists': { ...excludedBanLists },
-  'scbl-lib/db/export-membership': { membershipForPlayers },
+  'scbl-lib/db/export-membership': { membershipForPlayers, SCORING_FIELDS: ['threshold'] },
+  'scbl-lib/db/importer-models': { ImporterState },
   'scbl-lib/db/models': { ExportBan, ExportBanList, SteamUser },
-  // What the real apply-list.js imports.
+  // What the real apply-list.js, ban-list-sync.js, export-inputs.js and reputation-check.js import.
+  crypto: { createHash },
+  'scbl-lib/apis': { readBattlemetricsPages() {} },
   'scbl-lib/player-ids': { ...playerIds },
   'scbl-lib/db/sequelize': {
     ForeignKeyConstraintError,
@@ -203,12 +250,19 @@ const stubs = {
     createDiscordWebhookMessage() {},
     DELETED_WEBHOOK_CODES: [10015, 50027],
     describeError,
-    isDiscordWebhookUrl: () => false,
+    logText: (text) => text,
+    normaliseBattlemetricsID() {},
+    isDiscordWebhookUrl: (url) => url.startsWith('https://discord.com/api/webhooks/'),
     Logger: {
       verbose: (module, level, message) => logs.push({ module, level, message }),
       important: (module, message) => logs.push({ module, level: 1, message })
     },
-    sendDiscordWebhook() {}
+    // Discord says every webhook is deleted.
+    async sendDiscordWebhook() {
+      throw Object.assign(new Error('Discord answered HTTP 404: Unknown Webhook (code 10015)'), {
+        code: 10015
+      });
+    }
   }
 };
 
@@ -255,13 +309,18 @@ async function load(path) {
 }
 const Core = await load('../src/core.js');
 const ExportBanManager = await load('../src/export-ban-manager.js');
+// The run holds its locks.
+(await loaded.get(new URL('../src/run-control.js', import.meta.url).href)).namespace.setRunLock({
+  isHeld: async () => true
+});
 
 function reset() {
   events.length = 0;
   delays.length = 0;
   logs.length = 0;
   failures.clear();
-  stamped.length = 0;
+  released.length = 0;
+  removedWebhooks.length = 0;
   transactions = 0;
 }
 const retryLines = () =>
@@ -353,86 +412,120 @@ const RECALCULATED = [
   ['C,1', 'TO_BE_DELETED']
 ];
 
-// Without a failure, the batch reads which export bans its players qualify for with one statement
-// outside any transaction, and then reads and writes the export bans with one statement for each
-// kind of change, each on its own: A's are created, B's is created again, C's is queued to be
-// deleted and D's deleted, and the players are marked as recalculated.
+// Without a failure, the step reads what the last recalculation went by, what this one goes by and
+// the players, all of them queued, and the batch claims its players, reads which export bans they
+// qualify for with one statement outside any transaction, and then reads and writes the export bans
+// with one statement for each kind of change, each on its own: A's are created, B's is created
+// again, C's is queued to be deleted and D's deleted, and the players are taken off the queue.
+const KINDS_SENT = [
+  'row',
+  'day',
+  'ban lists',
+  'lists',
+  'configs',
+  'queue',
+  'players',
+  'types',
+  'save',
+  'claim',
+  'generate',
+  'read',
+  'create',
+  'update',
+  'update',
+  'destroy',
+  'release',
+  // What this one went by is read again, as it is saved only where it has not changed meanwhile.
+  'day',
+  'ban lists',
+  'lists',
+  'configs',
+  'save'
+];
 reset();
 setUpExportBans();
 let counts = {};
 await ExportBanManager.updateExportBans(counts);
-const WRITES = [
-  ['read', null],
-  ['create', null],
-  ['update', null],
-  ['update', null],
-  ['destroy', null],
-  ['stamp', null]
-];
-assert.deepStrictEqual(events, [['generate', null]].concat(WRITES));
 assert.deepStrictEqual(
-  [tableState(), stamped, counts.players, delays],
+  events,
+  KINDS_SENT.map((kind) => [kind, null])
+);
+assert.deepStrictEqual(
+  [tableState(), released, counts.players, delays],
   [RECALCULATED, players, 4, []]
 );
 
-// A lost connection fails that read, which is then sent again by itself, 5 seconds later, still
-// outside any transaction. The batch then goes on as usual.
-reset();
-setUpExportBans();
-fail('generate', connectionLost());
-counts = {};
-await ExportBanManager.updateExportBans(counts);
-assert.deepStrictEqual(
-  events,
-  [
-    ['generate', null],
-    ['generate', null]
-  ].concat(WRITES)
-);
-assert.deepStrictEqual([tableState(), counts.players, delays], [RECALCULATED, 4, [5000]]);
-assert.strictEqual(retryLines().length, 1);
+// A lost connection fails any of them, reads and writes alike, which is then sent again by itself,
+// 5 seconds later, still outside any transaction, and the step goes on as usual. So does a deadlock
+// or a lock wait timeout a write ends in, which rolls it back on its own. So each change is made
+// once.
+for (const kind of new Set(KINDS_SENT))
+  for (const error of [connectionLost, deadlock, lockWaitTimeout]) {
+    reset();
+    setUpExportBans();
+    fail(kind, error());
+    counts = {};
+    await ExportBanManager.updateExportBans(counts);
+    const at = KINDS_SENT.indexOf(kind);
+    assert.deepStrictEqual(
+      events,
+      KINDS_SENT.toSpliced(at, 0, kind).map((sent) => [sent, null]),
+      kind
+    );
+    assert.deepStrictEqual(
+      [tableState(), released, counts.players, delays],
+      [RECALCULATED, players, 4, [5000]],
+      kind
+    );
+    assert.strictEqual(retryLines().length, 1, kind);
+  }
 
-// A write that ends in a deadlock or a lock wait timeout, on its own, is rolled back and sent again
-// by itself, and the writes after it carry on as usual, so each change is made once. So is the
-// statement that marks the players as recalculated.
-reset();
-setUpExportBans();
-fail('create', deadlock());
-fail('update', lockWaitTimeout());
-fail('destroy', deadlock());
-fail('stamp', lockWaitTimeout(), deadlock());
-counts = {};
-await ExportBanManager.updateExportBans(counts);
-assert.deepStrictEqual(events, [
-  ['generate', null],
-  ['read', null],
-  ['create', null],
-  ['create', null],
-  ['update', null],
-  ['update', null],
-  ['update', null],
-  ['destroy', null],
-  ['destroy', null],
-  ['stamp', null],
-  ['stamp', null],
-  ['stamp', null]
-]);
-assert.deepStrictEqual(
-  [tableState(), stamped, counts.players, delays],
-  [RECALCULATED, players, 4, [5000, 5000, 5000, 5000, 5000]]
-);
-
-// Another error is not retried, and fails the step, with the batch's players not marked as
-// recalculated.
+// Another error is not retried, and fails the step, with the batch's players still on the queue.
 reset();
 setUpExportBans();
 fail('create', syntaxError());
 await assert.rejects(ExportBanManager.updateExportBans({}), /error in your SQL syntax/);
 assert.deepStrictEqual(
-  [events.filter(([kind]) => kind === 'create').length, stamped, delays],
+  [events.filter(([kind]) => kind === 'create').length, released, delays],
   [1, [], []]
 );
 
+// The removal of a webhook Discord says no longer exists reads the lists using it, and changes them
+// with one statement on its own. A deadlock, or a lock wait timeout, rolls that back, and it is made
+// again, 5 seconds later, until it goes through, so the webhook is removed in this run.
+const message = { getJSON: () => ({ embeds: [] }) };
+const list = (id, discordWebhook) => ({ id, name: 'List', server: 'Server', discordWebhook });
+const REMOVAL = [
+  ['webhook lists', null],
+  ['webhook', null]
+];
+reset();
+fail('webhook', deadlock(), lockWaitTimeout());
+await Core.sendExportBanListAlert(list(3, 'https://discord.com/api/webhooks/1/a'), message);
+assert.deepStrictEqual(events, [...REMOVAL, ...REMOVAL, ...REMOVAL]);
+assert.deepStrictEqual(
+  [removedWebhooks, delays],
+  [['https://discord.com/api/webhooks/1/a'], [5000, 5000]]
+);
+assert.match(
+  logs.at(-1).message,
+  /^Removed the Discord Webhook from Server's List "List" \(ID: 3\) and 1 other export ban list,/
+);
+
+// Nor is one that lasts: after 5 attempts in all, the webhook is left on its lists for a later run,
+// and the run goes on, with the failure logged.
+reset();
+fail('webhook', ...Array.from({ length: 5 }, deadlock));
+await Core.sendExportBanListAlert(list(5, 'https://discord.com/api/webhooks/2/b'), message);
+assert.deepStrictEqual(
+  [events.length, removedWebhooks, delays],
+  [10, [], [5000, 5000, 5000, 5000]]
+);
+assert.match(
+  logs.at(-1).message,
+  /^Failed to remove the deleted Discord Webhook from Server's List "List" \(ID: 5\): Deadlock found/
+);
+
 console.log(
-  'Lock retry checks passed: reputation points, orphans and ranks sent again as whole statements, the export recalculation read sent again after a lost connection, outside any transaction, its writes sent again on their own, and other errors not retried.'
+  'Lock retry checks passed: reputation points, orphans and ranks sent again as whole statements, each statement of the export recalculation sent again by itself, outside any transaction, a deleted webhook removal sent again after a deadlock, and other errors not retried.'
 );

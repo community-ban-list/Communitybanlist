@@ -263,12 +263,26 @@ const DETAILS = {
       .map(([count, what]) => `, ${formatCount(count)} ${what}`);
     return `${formatCount(updated)} of ${formatCount(due)} updated${others.join('')}`;
   },
-  // A recalculation that stopped part-way says of how many.
-  updateExportBans: ({ players }, progress) => {
+  // A recalculation that stopped part-way says of how many. In incremental mode it says whether it
+  // took only the queued players or every one, and then why. In either mode it says how many
+  // players' export bans it corrected that nothing had queued, when there were any.
+  updateExportBans: ({ players, mode, reason, queued, missed }, progress) => {
     if (!isCount(players)) return null;
-    return isCount(progress?.total) && progress.total > players
-      ? `${formatCount(players)} of ${plural(progress.total, 'player')}`
-      : plural(players, 'player');
+    const onlyQueued = mode === 'incremental' && typeof reason !== 'string';
+    // Without the progress, as when a later run finishes a run's status from its record, the
+    // players queued say of how many.
+    const all = isCount(progress?.total) ? progress.total : onlyQueued ? queued : null;
+    const total = isCount(all) && all > players ? all : null;
+    if (onlyQueued && players === 0 && total === null) return 'no players were queued';
+    const noun = onlyQueued ? 'queued player' : 'player';
+    const recalculated =
+      total === null ? plural(players, noun) : `${formatCount(players)} of ${plural(total, noun)}`;
+    const why = mode === 'incremental' && !onlyQueued ? ` (${plain(reason)})` : '';
+    const corrected =
+      isCount(missed) && missed > 0
+        ? `; ${formatCount(missed)} had wrong export bans though nothing had queued them, now corrected`
+        : '';
+    return `${recalculated}${why}${corrected}`;
   },
   // The export bans created, deleted and failed, each with how many were on BattleMetrics and
   // remote lists when it is not 0.
