@@ -80,14 +80,16 @@ jobs:
       - name: Run the tests of every workspace
         run: node scripts/run-tests.mjs
 
-  # Runs the statements that decide who is on an export ban list on a real MySQL 8.0, as production
-  # runs, which the Test job cannot: its test of them has no database, so it checks only their text.
-  # The test seeds made-up rows in an empty database of its own, in a throwaway MySQL container that
-  # ends with the job, and checks the players each statement finds (see
-  # scbl-lib/test/export-membership-mysql.js). It needs no secrets, so it runs for a fork's pull
-  # request too, and always on GitHub's own runners, never on dal-1, which has Docker access to the
-  # host. The image is pinned by digest, like the actions; Dependabot does not update it, so bump it
-  # by hand.
+  # Runs the statements that decide who is on an export ban list, and the importer's recalculation of
+  # the lists, on a real MySQL 8.0, as production runs, which the Test job cannot: its tests of them
+  # have no database, so they check only what is sent. Each test seeds made-up rows in an empty
+  # database, in a throwaway MySQL container that ends with the job, and drops its tables when it
+  # ends. One checks the players each statement finds (see scbl-lib/test/export-membership-mysql.js),
+  # and the other which players each run recalculates, also as their bans change at the same time (see
+  # ban-importer/test/export-recalculation-mysql.js). They need no secrets, so they run for a fork's
+  # pull request too, and always on GitHub's own runners, never on dal-1, which has Docker access to
+  # the host. The image is pinned by digest, like the actions; Dependabot does not update it, so bump
+  # it by hand.
   export-membership-sql:
     name: Export membership SQL
     runs-on: ubuntu-latest
@@ -126,17 +128,19 @@ jobs:
       - name: Install dependencies
         run: yarn install
 
-      # With no database the test would skip itself and pass, as it does in the Test job.
-      # TEST_DATABASE_REQUIRED makes it fail instead, so this job can't pass without the checks.
+      # With no database the tests would skip themselves and pass, as they do in the Test job.
+      # TEST_DATABASE_REQUIRED makes them fail instead, so this job can't pass without the checks.
       # MySQL 8 makes the user with caching_sha2_password, whose first sign-in over a connection
       # without TLS needs the server's public key, which mysql2 3.27 and later no longer fetch
       # unless allowPublicKeyRetrieval is set. Sequelize passes the URI's query to mysql2. Fetching
       # the key is safe here, as the connection never leaves the runner.
-      - name: Run the export membership statements on MySQL
+      - name: Run the export membership and recalculation checks on MySQL
         env:
           TEST_DATABASE_URI: mysql://cbl_test:cbl_test@127.0.0.1:3306/cbl_test?allowPublicKeyRetrieval=true
           TEST_DATABASE_REQUIRED: '1'
-        run: node --experimental-vm-modules scbl-lib/test/export-membership-mysql.js
+        run: |
+          node --experimental-vm-modules scbl-lib/test/export-membership-mysql.js
+          node --experimental-vm-modules ban-importer/test/export-recalculation-mysql.js
 
   # Each image's build stage installs its dependencies and runs its tests. The base images come from
   # dhi.io, which needs a login with the same Docker Hub secrets as the image workflows. A fork's

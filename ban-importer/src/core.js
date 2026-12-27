@@ -105,6 +105,10 @@ export default class Core {
   // transaction of its own, MySQL then rolls back that statement alone, and it is run again as a
   // whole after 5 seconds, up to 5 times in all, as the import's batches are (see retryOperation).
   // Each works its values out afresh from the bans, so running it again is safe.
+
+  // Clear the points of the players left with no bans, and queue them for a recalculation of their
+  // export bans (see export-queue.js), as the removal of their bans may not have, e.g. one made by
+  // hand in phpMyAdmin. As it takes only players who still have points, it queues each once.
   static async clearOrphanedUsers() {
     Logger.verbose('Core', 2, 'Clearing reputation points of orphaned Steam users...');
     const profileStartTime = Date.now();
@@ -112,7 +116,7 @@ export default class Core {
       sequelize.query(
         `UPDATE SteamUsers 
       SET 
-      reputationPoints = 0, reputationPointsMonthBefore = 0, lastRefreshedReputationPoints = now(), lastRefreshedReputationRank = now(), lastRefreshedExport = now() 
+      reputationPoints = 0, reputationPointsMonthBefore = 0, lastRefreshedReputationPoints = now(), lastRefreshedReputationRank = now(), lastRefreshedExport = NULL 
       WHERE 
       id IN (
         SELECT id FROM (

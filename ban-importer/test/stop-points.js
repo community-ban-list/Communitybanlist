@@ -1249,6 +1249,7 @@ for (const [lock, mismatched, writes] of [
             [7, 'TO_BE_CREATED', null]
           ].map(([list, status, battlemetricsID]) => ({
             id: `0,${list}`,
+            steamUser: '0',
             exportBanList: list,
             status,
             battlemetricsID
@@ -1263,9 +1264,24 @@ for (const [lock, mismatched, writes] of [
           [1, 2, 3, 4, 5, 6, 7].map((id) => ({ id, type: id === 4 ? 'remote' : 'battlemetrics' }))
       },
       SteamUser: {
-        findAll: async () => Array.from({ length: 600 }, (_, index) => ({ id: `${index}` })),
-        update: async () => events.push('mark updated')
+        findAll: async () => Array.from({ length: 600 }, (_, index) => ({ id: `${index}` }))
       }
+    },
+    './ban-list-sync.js': { unquote: (value) => value ?? '' },
+    './reputation-check.js': { dueAt: () => 0 },
+    './export-queue.js': {
+      readQueued: async () => ['0', '599'],
+      readQueuedOf: async () => [],
+      claimQueued: async (players) => events.push(`claim ${players}`),
+      releaseClaimed: async (players) => events.push(`release ${players}`)
+    },
+    './export-inputs.js': {
+      readLastFull: async () => ({ why: 'none' }),
+      readInputs: async () => ({}),
+      changedInputs: () => [],
+      unchangedInputs: (before) => before,
+      savePending: async () => events.push('save pending'),
+      saveFull: async () => events.push('save')
     },
     'scbl-lib/db/sequelize': {
       Op: { in: 'in', notIn: 'notIn', not: 'not', ne: 'ne', or: 'or' }
@@ -1276,6 +1292,8 @@ for (const [lock, mismatched, writes] of [
   const error = await ended(manager.exports.updateExportBans(), 'the export ban update');
   assert.strictEqual(error.name, 'RunStopped');
   assert.deepStrictEqual(events, [
+    'save pending',
+    'claim 0',
     'generate',
     'read',
     'create',
@@ -1285,7 +1303,7 @@ for (const [lock, mismatched, writes] of [
     'update',
     'update',
     'destroy',
-    'mark updated'
+    'release 0'
   ]);
 }
 
