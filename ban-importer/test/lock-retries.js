@@ -9,9 +9,11 @@ import describeError from '../../scbl-lib/utils/describe-error.js';
 // Check that the statements that recalculate players' reputation points, ranks and export bans are
 // run again when MySQL ends them in a deadlock or a lock wait timeout, as a bot command that
 // deletes ban lists' bans at the same time can make it, each statement on its own as a whole. The
-// read of the export bans players qualify for neither locks rows nor waits for a lock, so what it
-// is run again after is the database being out of reach, here a lost connection. Other errors are
-// not retried. There is no database: a stand-in records each statement and transaction, and fails
+// reads of the export recalculation, of the players, the lists' types, the export bans players
+// qualify for and those they have, neither lock rows nor wait for a lock, so what they are run
+// again after is the database being out of reach, here a lost connection. The removal of a Discord
+// webhook Discord says no longer exists, which can end in a deadlock with a list given to another
+// user, is run again too. Other errors are not retried. There is no database: a stand-in records each statement and transaction, and fails
 // those a check names, as MySQL would, and the waits between attempts are skipped but recorded.
 // core.js and export-ban-manager.js are loaded with the real apply-list.js and run-control.js.
 
@@ -161,16 +163,34 @@ const ExportBan = {
     for (const [id, row] of table) if (matches(row, where)) table.delete(id);
   }
 };
+// The export ban lists that had a webhook removed, by the webhook, as the removal named it.
+const removedWebhooks = [];
 const ExportBanList = {
-  async findAll() {
+  async findAll({ where }) {
+    if (where) {
+      // The lists that use a webhook: 3 and 5.
+      assert.deepStrictEqual(Object.keys(where), ['discordWebhook']);
+      send('webhook lists');
+      return [{ id: 3 }, { id: 5 }];
+    }
+    send('types');
     return [
       { id: 1, type: 'battlemetrics' },
       { id: 2, type: 'remote' }
     ];
+  },
+  async update(values, { where }) {
+    assert.deepStrictEqual({ ...values }, { discordWebhook: null });
+    // Only the lists read are changed, by ID, and only while they still use the webhook.
+    assert.deepStrictEqual([...where.id[Op.in]], [3, 5]);
+    send('webhook');
+    removedWebhooks.push(where.discordWebhook);
+    return [2];
   }
 };
 const SteamUser = {
   async findAll() {
+    send('players');
     return players.map((id) => ({ id }));
   },
   async update(values, { where }) {
@@ -203,12 +223,17 @@ const stubs = {
     createDiscordWebhookMessage() {},
     DELETED_WEBHOOK_CODES: [10015, 50027],
     describeError,
-    isDiscordWebhookUrl: () => false,
+    isDiscordWebhookUrl: (url) => url.startsWith('https://discord.com/api/webhooks/'),
     Logger: {
       verbose: (module, level, message) => logs.push({ module, level, message }),
       important: (module, message) => logs.push({ module, level: 1, message })
     },
-    sendDiscordWebhook() {}
+    // Discord says every webhook is deleted.
+    async sendDiscordWebhook() {
+      throw Object.assign(new Error('Discord answered HTTP 404: Unknown Webhook (code 10015)'), {
+        code: 10015
+      });
+    }
   }
 };
 
@@ -262,6 +287,7 @@ function reset() {
   logs.length = 0;
   failures.clear();
   stamped.length = 0;
+  removedWebhooks.length = 0;
   transactions = 0;
 }
 const retryLines = () =>
@@ -369,7 +395,11 @@ const WRITES = [
   ['destroy', null],
   ['stamp', null]
 ];
-assert.deepStrictEqual(events, [['generate', null]].concat(WRITES));
+const READS = [
+  ['players', null],
+  ['types', null]
+];
+assert.deepStrictEqual(events, [...READS, ['generate', null]].concat(WRITES));
 assert.deepStrictEqual(
   [tableState(), stamped, counts.players, delays],
   [RECALCULATED, players, 4, []]
@@ -382,15 +412,33 @@ setUpExportBans();
 fail('generate', connectionLost());
 counts = {};
 await ExportBanManager.updateExportBans(counts);
-assert.deepStrictEqual(
-  events,
-  [
-    ['generate', null],
-    ['generate', null]
-  ].concat(WRITES)
-);
+assert.deepStrictEqual(events, [...READS, ['generate', null], ['generate', null]].concat(WRITES));
 assert.deepStrictEqual([tableState(), counts.players, delays], [RECALCULATED, 4, [5000]]);
 assert.strictEqual(retryLines().length, 1);
+
+// So is each of the step's other reads, the players, the lists' types and the batch's export bans,
+// each sent again by itself, and the step then goes on as usual.
+reset();
+setUpExportBans();
+fail('players', connectionLost());
+fail('types', connectionLost());
+fail('read', connectionLost());
+counts = {};
+await ExportBanManager.updateExportBans(counts);
+assert.deepStrictEqual(events, [
+  ['players', null],
+  ['players', null],
+  ['types', null],
+  ['types', null],
+  ['generate', null],
+  ['read', null],
+  ...WRITES
+]);
+assert.deepStrictEqual(
+  [tableState(), stamped, counts.players, delays],
+  [RECALCULATED, players, 4, [5000, 5000, 5000]]
+);
+assert.strictEqual(retryLines().length, 3);
 
 // A write that ends in a deadlock or a lock wait timeout, on its own, is rolled back and sent again
 // by itself, and the writes after it carry on as usual, so each change is made once. So is the
@@ -404,6 +452,7 @@ fail('stamp', lockWaitTimeout(), deadlock());
 counts = {};
 await ExportBanManager.updateExportBans(counts);
 assert.deepStrictEqual(events, [
+  ...READS,
   ['generate', null],
   ['read', null],
   ['create', null],
@@ -433,6 +482,42 @@ assert.deepStrictEqual(
   [1, [], []]
 );
 
+// The removal of a webhook Discord says no longer exists reads the lists using it, and changes them
+// with one statement on its own. A deadlock, or a lock wait timeout, rolls that back, and it is made
+// again, 5 seconds later, until it goes through, so the webhook is removed in this run.
+const message = { getJSON: () => ({ embeds: [] }) };
+const list = (id, discordWebhook) => ({ id, name: 'List', server: 'Server', discordWebhook });
+const REMOVAL = [
+  ['webhook lists', null],
+  ['webhook', null]
+];
+reset();
+fail('webhook', deadlock(), lockWaitTimeout());
+await Core.sendExportBanListAlert(list(3, 'https://discord.com/api/webhooks/1/a'), message);
+assert.deepStrictEqual(events, [...REMOVAL, ...REMOVAL, ...REMOVAL]);
+assert.deepStrictEqual(
+  [removedWebhooks, delays],
+  [['https://discord.com/api/webhooks/1/a'], [5000, 5000]]
+);
+assert.match(
+  logs.at(-1).message,
+  /^Removed the Discord Webhook from Server's List "List" \(ID: 3\) and 1 other export ban list,/
+);
+
+// Nor is one that lasts: after 5 attempts in all, the webhook is left on its lists for a later run,
+// and the run goes on, with the failure logged.
+reset();
+fail('webhook', ...Array.from({ length: 5 }, deadlock));
+await Core.sendExportBanListAlert(list(5, 'https://discord.com/api/webhooks/2/b'), message);
+assert.deepStrictEqual(
+  [events.length, removedWebhooks, delays],
+  [10, [], [5000, 5000, 5000, 5000]]
+);
+assert.match(
+  logs.at(-1).message,
+  /^Failed to remove the deleted Discord Webhook from Server's List "List" \(ID: 5\): Deadlock found/
+);
+
 console.log(
-  'Lock retry checks passed: reputation points, orphans and ranks sent again as whole statements, the export recalculation read sent again after a lost connection, outside any transaction, its writes sent again on their own, and other errors not retried.'
+  'Lock retry checks passed: reputation points, orphans and ranks sent again as whole statements, the export recalculation reads sent again after a lost connection, outside any transaction, its writes sent again on their own, a deleted webhook removal sent again after a deadlock, and other errors not retried.'
 );

@@ -86,7 +86,8 @@ function findChanges(generatedBans, exportBans, listTypes) {
 // read see changes committed while it waited, which now count from the next run. And the locks
 // made website and bot changes to those rows wait for the read, or end in a deadlock with it. The
 // read writes nothing, so it can be run again, as the writes are, when the database could not be
-// reached, e.g. after a lost connection.
+// reached, e.g. after a lost connection. So can the step's other reads: of the players, of the
+// lists' types, and of each batch's export bans.
 
 // Write the items in statements of at most MAX_ROWS_PER_WRITE, and make none when there are none.
 // Each statement runs on its own, and is run again when it ends in a deadlock or a lock wait
@@ -115,7 +116,7 @@ export default class ExportBanManager {
     Logger.verbose('ExportBanManager', 2, 'Fetching Steam users to update...');
     const profileStartTime = Date.now();
     const { excluded: excludedBanLists } = await pausedBanLists({ startedAt });
-    const users = await SteamUser.findAll({ attributes: ['id'] });
+    const users = await retryOperation(() => SteamUser.findAll({ attributes: ['id'] }));
     Logger.verbose(
       'ExportBanManager',
       2,
@@ -130,9 +131,9 @@ export default class ExportBanManager {
     // read once a run, as a list's type never changes, and a list made during the run has no export
     // bans queued to be deleted.
     const listTypes = new Map(
-      (await ExportBanList.findAll({ attributes: ['id', 'type'], raw: true })).map(
-        ({ id, type }) => [id, type]
-      )
+      (
+        await retryOperation(() => ExportBanList.findAll({ attributes: ['id', 'type'], raw: true }))
+      ).map(({ id, type }) => [id, type])
     );
 
     const startingLength = users.length;
@@ -177,15 +178,17 @@ export default class ExportBanManager {
       // to 1 second a statement, most of it spent planning.
       const changes = findChanges(
         generatedBans,
-        await ExportBan.findAll({
-          attributes: ['id', 'exportBanList', 'status', 'battlemetricsID'],
-          where: {
-            steamUser: {
-              [Op.in]: batch.map((steamUser) => steamUser.id)
-            }
-          },
-          raw: true
-        }),
+        await retryOperation(() =>
+          ExportBan.findAll({
+            attributes: ['id', 'exportBanList', 'status', 'battlemetricsID'],
+            where: {
+              steamUser: {
+                [Op.in]: batch.map((steamUser) => steamUser.id)
+              }
+            },
+            raw: true
+          })
+        ),
         listTypes
       );
 
