@@ -201,14 +201,28 @@ export default class RunRecord {
   }
 }
 
-// Whether a run counts as a success: it exited 0, or finished below its floor, and its import
+// Whether a run was stopped, by its time limit or a signal, only in its last step, the export push,
+// while it was getting through its export bans: every other step had finished, and the push had made
+// more changes than had failed. BattleMetrics limits how many it makes a minute, so a large backlog,
+// e.g. once a large ban list is resumed, takes several runs, each carrying on where the last left
+// off. A push that changed nothing, or mostly failed, is not getting through them.
+function stoppedInExportBacklog(record) {
+  if (record?.outcome !== 'interrupted' || record.phase !== 'exportExportBans') return false;
+  const { created, deleted, failed } = record.counts?.exportExportBans ?? {};
+  return created + deleted > failed;
+}
+
+// Whether a run counts as a success: it exited 0, finished below its floor, or was stopped only
+// while its export push was getting through a backlog (see stoppedInExportBacklog), and its import
 // imported at least one ban list, if it had any to import. A run while every list fails, e.g.
 // during a BattleMetrics outage, does not, so it cannot hold off the stale alert, and nor does a
 // dry run, which imports nothing, or a run below its floor that skipped its import. One that
-// imported does, or the stale alert would repeat every cadence on top of the floor's own alert. A
-// run whose import gave no counts is judged by its exit code.
+// imported does, or the stale alert would repeat every cadence on top of the floor's own alert, or
+// for as long as the backlog takes, though the ban lists are imported as usual and only the export
+// bans are behind. A run whose import gave no counts is judged by how it ended.
 export function succeeded(record) {
-  if (record?.exitCode !== 0 && record?.outcome !== 'belowFloor') return false;
+  if (record?.exitCode !== 0 && record?.outcome !== 'belowFloor' && !stoppedInExportBacklog(record))
+    return false;
   if (record.counts?.importBans?.dryRun === true || record.counts?.importBans?.ran === false)
     return false;
   const banLists = record.counts?.importBans?.banLists;
@@ -437,10 +451,13 @@ export async function alertIfStale({
       if (lastRun.reason) how = ` (${lastRun.reason})`;
       else if (lastRun.exitCode === 0 && importBans?.dryRun === true)
         how = ', but was a dry run, which imports nothing';
-      // A run that finished, also below its floor, whose import ran but imported no list did not
-      // succeed for that, which a run below its floor says beside why it skipped what it did.
+      // A run that finished, also below its floor, or was stopped only while its export push was
+      // getting through a backlog, whose import ran but imported no list did not succeed for that,
+      // which it says beside why it skipped what it did, or why it was stopped.
       if (
-        (lastRun.exitCode === 0 || lastRun.outcome === 'belowFloor') &&
+        (lastRun.exitCode === 0 ||
+          lastRun.outcome === 'belowFloor' ||
+          stoppedInExportBacklog(lastRun)) &&
         importBans?.ran !== false &&
         importBans?.dryRun !== true &&
         !succeeded(lastRun)

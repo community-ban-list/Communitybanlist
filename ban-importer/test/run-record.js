@@ -453,6 +453,60 @@ const plain = (value) => JSON.parse(JSON.stringify(value));
   assert.ok(!('belowFloor' in new RunRecord().end('finished', 0)));
 }
 
+// A run that was stopped, e.g. by its time limit, only as its last step, the export push, was
+// getting through a backlog counts as a success, as every other step had finished, or the stale
+// alert would repeat every cadence until the backlog is done. It does not when the push changed
+// nothing, or had no more changes made than failed, nor when the import would not count for a run
+// that finished, nor when the run was stopped in another step, also one after the push, or failed.
+{
+  const database = fakeDatabase();
+  const { default: RunRecord, saveRecord, succeeded, STATE } = await loadRunRecord(database);
+  const imported = { lists: 2, banLists: [{ id: 1, error: 'Error: down' }, { id: 2 }] };
+  const pushed = { queued: 21961, created: 3485, deleted: 0, failed: 0 };
+  const stopped = ({
+    importBans = imported,
+    exportExportBans = pushed,
+    phase = 'exportExportBans',
+    end = ['interrupted', 3, 'Stopped, as it took longer than 1200s']
+  } = {}) => {
+    const run = new RunRecord();
+    run.phase = phase;
+    run.count('importBans', () => importBans);
+    run.count('exportExportBans', () => exportExportBans);
+    return run.end(...end);
+  };
+
+  const backlog = stopped();
+  assert.strictEqual(succeeded(backlog), true);
+  await saveRecord(backlog);
+  assert.strictEqual(database.read(STATE.LAST_SUCCESS_AT), backlog.startedAt);
+  assert.strictEqual(database.read(STATE.LAST_RUN).outcome, 'interrupted');
+
+  const push = (created, deleted, failed) => ({
+    exportExportBans: { queued: 100, created, deleted, failed }
+  });
+  const down = { id: 1, error: 'Error: Request failed with status code 503' };
+  for (const [what, options, expected] of [
+    [
+      'was stopped by a signal',
+      { end: ['interrupted', 3, 'Stopped, as it received SIGTERM'] },
+      true
+    ],
+    ['only deleted', push(0, 5, 0), true],
+    ['made more changes than failed', push(3, 3, 5), true],
+    ['made as many changes as failed', push(3, 2, 5), false],
+    ['changed nothing', push(0, 0, 0), false],
+    ['did not start its changes', { exportExportBans: null }, false],
+    ['had no lists to import', { importBans: { lists: 0, banLists: [] } }, true],
+    ['imported none of its lists', { importBans: { lists: 1, banLists: [down] } }, false],
+    ['skipped its import', { importBans: { ran: false, belowFloor: true } }, false],
+    ['was a dry run', { importBans: { ...imported, dryRun: true } }, false],
+    ['was stopped in a later step', { phase: 'later' }, false],
+    ['failed in the push', { end: ['failed', 1, 'Error: Deadlock found'] }, false]
+  ])
+    assert.strictEqual(succeeded(stopped(options)), expected, what);
+}
+
 // Whether a run is to post that the importer is below its floor: at once when none has, or the last
 // lacked something else, and then once an hour, by when runs started, with 5 minutes of leeway. Two
 // runs at once cannot both post it, as its row is read with a row lock, and a run that posts saves
@@ -824,6 +878,36 @@ for (const [minutes, stale] of [
   );
 }
 
+// So does one that was stopped while its export push was getting through a backlog, beside why it
+// was stopped, as the time limit is not what kept it from succeeding. One whose push got nowhere, or
+// that was stopped in another step, gives only why it was stopped.
+for (const [phase, created, told] of [
+  ['exportExportBans', 3485, true],
+  ['exportExportBans', 0, false],
+  ['updateExportBans', 0, false]
+]) {
+  const lastRun = {
+    endedAt: '2026-10-15T11:30:00.000Z',
+    outcome: 'interrupted',
+    exitCode: 3,
+    reason: 'Stopped, as it took longer than 1200s',
+    phase,
+    counts: {
+      importBans: { lists: 20, failedLists: 20, banLists: [{ id: 1, error: 'Error: down' }] },
+      exportExportBans: { queued: 21961, created, deleted: 0, failed: 0 }
+    }
+  };
+  const database = fakeDatabase({
+    rows: stalenessRows(START - 3 * CADENCE, { lastRun: JSON.stringify(lastRun) })
+  });
+  const { alertIfStale, discord } = await loadRunRecord(database);
+  assert.strictEqual(await alertIfStale({ cadenceSeconds }), true);
+  assert.strictEqual(
+    discord[0].slice(discord[0].indexOf('The last run ended')),
+    `The last run ended at 2026-10-15T11:30:00.000Z with exit code 3 (Stopped, as it took longer than 1200s)${told ? ', but imported none of its 20 ban lists' : ''}.`
+  );
+}
+
 // So does one that finished below its floor, whose import ran but imported none of its lists,
 // beside why it skipped what it did, as the floor is not what kept it from succeeding. One below its
 // floor that skipped its import gives only why.
@@ -1081,5 +1165,5 @@ for (const held of ['service', 'run']) {
 }
 
 console.log(
-  'Run record checks passed: what a record holds, also when it ends while a phase is under way, reasons cut on a character boundary, saving it with the latest 100 summaries, what counts as a success, also below the floor, when that alert is posted, and noted once the importer is at its floor, the staleness alert on the schedule, with its limit of one a cadence, and what it says of the last run, also below its floor, the run status message to check, with the record of its run, and the importer service: its cycles, its row and its alert.'
+  'Run record checks passed: what a record holds, also when it ends while a phase is under way, reasons cut on a character boundary, saving it with the latest 100 summaries, what counts as a success, also below the floor and in an export backlog, when the alert below the floor is posted, and noted once the importer is at its floor, the staleness alert on the schedule, with its limit of one a cadence, and what it says of the last run, also below its floor, the run status message to check, with the record of its run, and the importer service: its cycles, its row and its alert.'
 );

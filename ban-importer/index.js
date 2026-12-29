@@ -60,6 +60,8 @@ function counted(name, work) {
 // get the data wrong, names the feature (needs), and is skipped while the importer's floor names it
 // and this image lacks it (see RunState in run.js). The export recalculation and the export push
 // are the only steps that write export bans or send them: the others only queue players for them.
+// The export push comes last, as a run that is stopped while it gets through a backlog of export
+// bans counts as a success, having done everything else (see succeeded in run-record.js).
 const steps = [];
 const writes = !banImporter.dryRun;
 if (TASKS_TO_COMPLETE.IMPORT_BANS)
