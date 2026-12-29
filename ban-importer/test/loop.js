@@ -2159,6 +2159,71 @@ for (const mode of ['changes', 'status', 'both']) {
   service.process.emit('SIGTERM', 'SIGTERM');
   assert.strictEqual(await service.finish(running), 0, mode);
 }
+// Cycles that import their lists and are then stopped by their time limit, as their export push gets
+// through a backlog, e.g. once a large ban list is resumed, count as successes, so however many of
+// them there are, no stale alert is posted, though each still posts that it reached its time limit.
+// Once the push gets nowhere, the alert comes with the first cycle that starts 3 cadences or more
+// after the last one that counted. Here each cycle is stopped after 20 minutes, the cadence is 10,
+// and the last success was 10 minutes before the service started.
+{
+  const service = await loadLoop({
+    env: { IMPORTER_CYCLE_SECONDS: '600', IMPORTER_MAX_CYCLE_SECONDS: '1200' },
+    state: { rows: { lastSuccessAt: new Date(START - 10 * MINUTE).toISOString() } }
+  });
+  let pushing = true;
+  let counts;
+  const running = service.start([
+    step('importBans', () => service.wait(4 * MINUTE), importCounts),
+    step(
+      'exportExportBans',
+      async () => {
+        counts = { queued: 1000, created: 0, deleted: 0, failed: 0 };
+        for (;;) {
+          service.control.stopIfRequested();
+          await service.wait(30 * SECOND);
+          if (pushing) counts.created++;
+        }
+      },
+      () => counts
+    )
+  ]);
+  // Every stale alert, also one whose time is in hours, as it is from 2 hours on.
+  const stale = () => service.discord.filter((line) => line.startsWith('The CBL update is stale'));
+  await service.runUntil(() => service.records().length === 7, 'seven cycles');
+  await service.runTo(service.now() + 30 * SECOND);
+  const records = service.records();
+  assert.deepStrictEqual(
+    records.map(({ outcome, phase, seconds }) => [outcome, phase, seconds]),
+    Array.from({ length: 7 }, () => ['interrupted', 'exportExportBans', 1200])
+  );
+  assert.ok(records.every((record) => record.counts.exportExportBans.created > 0));
+  assert.deepStrictEqual(stale(), []);
+  assert.strictEqual(
+    service.discord.filter((line) => / has taken longer than 1200s /.test(line)).length,
+    7
+  );
+  assert.strictEqual(service.state.read('lastSuccessAt'), records[6].startedAt);
+
+  pushing = false;
+  await service.runUntil(() => service.records().length === 9, 'nine cycles');
+  await service.runTo(service.now() + 30 * SECOND);
+  // Cycle 8 starts 2 cadences after cycle 7, the last that counts, and cycle 9 starts 4 after it.
+  const [eighth, ninth] = service.records().slice(7);
+  assert.deepStrictEqual(
+    [eighth, ninth].map((record) => record.counts.exportExportBans.created),
+    [0, 0]
+  );
+  assert.strictEqual(service.state.read('lastSuccessAt'), records[6].startedAt);
+  assert.strictEqual(stale().length, 1);
+  assert.deepStrictEqual(STALE.exec(stale()[0]).slice(2), [
+    records[6].startedAt,
+    ninth.endedAt,
+    '3',
+    ' (Stopped, as it took longer than 1200s)'
+  ]);
+  service.process.emit('SIGTERM', 'SIGTERM');
+  assert.strictEqual(await service.finish(running), 0);
+}
 // A cycle that ends once the service is stopping does not check, which leaves the time for the
 // service's last messages, and nor does one whose record could not be saved as the database is
 // unavailable, as the check could not read it either. The check reads the state first, which
@@ -4129,5 +4194,5 @@ for (const [row, reason, belowFloor, firstLine] of [
 }
 
 console.log(
-  'Importer service checks passed: cycle timing, overruns, the time limit and its hard exit, signals and the 55 s stop limit, the stop deadline, its end and its record, the statements stopped before the locks are freed, a second signal, a lost lock, the run lock held only during cycles, the database, the service lock and the run lock waited for, health, the stale alert of failed cycles, each Discord mode, the status message kept across restarts and saved once posted again, the status message kept at the bottom of the log channel, after its own embeds and summaries, the lines of the web server and the bot, and a restart, its old copies deleted, also after a failed delete, the setting off, and its end only editing it, the hourly summary, nothing growing per cycle, and the floors: the heartbeat of each cycle, cycles below them, the alert across cycles and processes, also again once a cycle found the image at its floor, health, also after a failed read, a step that names no known feature, and a dry run.'
+  'Importer service checks passed: cycle timing, overruns, the time limit and its hard exit, signals and the 55 s stop limit, the stop deadline, its end and its record, the statements stopped before the locks are freed, a second signal, a lost lock, the run lock held only during cycles, the database, the service lock and the run lock waited for, health, the stale alert of failed cycles, and none while the export push gets through a backlog, each Discord mode, the status message kept across restarts and saved once posted again, the status message kept at the bottom of the log channel, after its own embeds and summaries, the lines of the web server and the bot, and a restart, its old copies deleted, also after a failed delete, the setting off, and its end only editing it, the hourly summary, nothing growing per cycle, and the floors: the heartbeat of each cycle, cycles below them, the alert across cycles and processes, also again once a cycle found the image at its floor, health, also after a failed read, a step that names no known feature, and a dry run.'
 );
