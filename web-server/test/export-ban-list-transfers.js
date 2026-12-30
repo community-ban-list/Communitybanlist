@@ -13,10 +13,11 @@ import Validators from '../../scbl-lib/validators.js';
 // given to another user, or save a change to a list that is then removed. Changes go through
 // mutation/index.js to the real resolvers, with a stand-in for the database that locks rows as
 // MySQL does for the statements they make. The transfer and the removal make the database steps of
-// the bot's transferIfUnchanged and removeOne (discord-bot/src/commands/exportbanlist.js), in the
-// order the bot's own checks hold them to. Webhook tests, counts of players and deletions of
-// BattleMetrics ban lists wait until a check lets them finish, so a transfer can be made while a
-// change waits for one of them, and a transaction can be held while it has a lock.
+// transferIfUnchanged and removeOne, which the bot uses (transfer-export-ban-list.js and
+// remove-export-ban-lists.js in scbl-lib/admin), in the order the bot's own checks hold them to.
+// Webhook tests, counts of players and deletions of BattleMetrics ban lists wait until a check lets
+// them finish, so a transfer can be made while a change waits for one of them, and a transaction
+// can be held while it has a lock.
 
 // Load a module in a context. The imports in `stubs` get those exports, and other relative imports
 // load the real files.

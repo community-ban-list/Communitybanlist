@@ -1,10 +1,6 @@
-import { BanList, ExportBanList, Organisation } from 'scbl-lib/db/models';
-import { Op } from 'scbl-lib/db/sequelize';
-import { isSameBattlemetricsID } from 'scbl-lib/utils';
+import * as admin from 'scbl-lib/admin';
 
-import { checkBanListSource } from './ban-list-source.js';
-import { formatBanListName } from './format.js';
-import UserError from './user-error.js';
+import { STYLE } from './format.js';
 
 export function banListTypeOption(option) {
   return option
@@ -28,38 +24,14 @@ export function skipCheckOption(option) {
     .setDescription('Save without test fetching the ban list first.');
 }
 
-// CBL's own BattleMetrics export ban lists can be read like a partner's ban list, but importing one
-// would feed the players CBL exports back in as new bans, which keeps them on the export ban lists.
-// The IDs are compared ignoring case, hyphens and spaces, as the ban importer compares them.
-async function checkNotExportBanList(source) {
-  const exportBanLists = await ExportBanList.findAll({
-    attributes: ['id', 'battlemetricsID'],
-    where: { battlemetricsID: { [Op.ne]: null } }
-  });
-  const exportBanList = exportBanLists.find(({ battlemetricsID }) =>
-    isSameBattlemetricsID(battlemetricsID, source)
-  );
-  if (!exportBanList) return;
-
-  throw new UserError(
-    `That source is one of CBL's own export ban lists (#${exportBanList.id}), not a partner's ban list. Importing it would feed the players CBL exports back in as new bans.`
-  );
-}
-
-// Importing the same source twice would count each of its bans twice. These checks run even with
-// skip_check, which only skips the test fetch.
-export async function checkBanListSourceUnused(type, source, banList = null) {
-  if (type === 'battlemetrics') await checkNotExportBanList(source);
-
-  const where = { type, source };
-  if (banList) where.id = { [Op.ne]: banList.id };
-
-  const existing = await BanList.findOne({ where, include: [Organisation] });
-  if (!existing) return;
-
-  const usedBy = formatBanListName(existing, existing.Organisation);
-  throw new UserError(`That source is already used by ${usedBy} (#${existing.id}).`);
-}
+// scbl-lib's checks of a ban list source, with their messages marked up for Discord. The checks of
+// whether a source is used already run even with skip_check, which only skips the test fetch.
+export const parseBanListSource = (type, input) =>
+  admin.parseBanListSource(type, input, { style: STYLE });
+export const checkBanListSourceUnused = (type, source, banList = null) =>
+  admin.checkBanListSourceUnused(type, source, { banList, style: STYLE });
+export const checkBanListSource = (type, source) =>
+  admin.checkBanListSource(type, source, { style: STYLE });
 
 // Test fetch the source unless the skip_check option is set, and describe the result.
 export async function checkBanListSourceOption(interaction, type, source) {

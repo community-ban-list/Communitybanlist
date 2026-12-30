@@ -1,14 +1,9 @@
 import { EmbedBuilder, escapeMarkdown, time, TimestampStyles } from 'discord.js';
 
-import { logText } from 'scbl-lib/utils';
+import { formatBanListType, pauseState, plural } from 'scbl-lib/admin';
 
 // The CBL brand colour used in its Discord webhook messages.
 const COLOR = 0xffc40b;
-
-const BAN_LIST_TYPES = {
-  remote: 'Remote',
-  battlemetrics: 'BattleMetrics'
-};
 
 export function bold(text) {
   return `**${escapeMarkdown(text)}**`;
@@ -18,40 +13,15 @@ export function truncate(text, length) {
   return text.length > length ? `${text.slice(0, length - 1)}…` : text;
 }
 
-export function plural(count, noun) {
-  return `${count.toLocaleString('en-US')} ${noun}${count === 1 ? '' : 's'}`;
-}
+// How scbl-lib's admin operations mark up their messages for Discord (see scbl-lib/admin/style.js).
+export const STYLE = {
+  bold,
+  code: (text) => `\`${text}\``,
+  skipCheck: '`skip_check`'
+};
 
 export function formatBanListName(banList, organisation) {
   return `${bold(organisation.name)} / ${bold(banList.name)}`;
-}
-
-// A name, or other text someone chose, in quotes, as the audit log gives it: kept on one line and
-// shown as written (logText), as the website's lines give names, so it cannot start a line that
-// looks like another one, or hide part of its line. Only for the log: replies escape names with
-// bold.
-export const quote = (text) => `"${logText(text)}"`;
-
-// Describe the organisation for the audit log.
-export function describeOrganisation(organisation) {
-  return `organisation ${quote(organisation.name)} (ID: ${organisation.id})`;
-}
-
-// Describe the ban list for the audit log.
-export function describeBanList(banList, organisation) {
-  return `ban list ${quote(banList.name)} (ID: ${banList.id}) of ${describeOrganisation(organisation)}`;
-}
-
-export function formatBanListType(type) {
-  return BAN_LIST_TYPES[type] || type;
-}
-
-// How a paused ban list's row (see scbl-lib/db/ban-list-suspensions.js) is shown: suspended, as
-// its import is stopped and its bans count for nothing, or resuming, as it is imported again while
-// its bans still count for nothing, until the ban importer has caught up with it.
-export function pauseState(paused) {
-  if (!paused) return null;
-  return paused.resumedAt === null || paused.resumedAt === undefined ? 'suspended' : 'resuming';
 }
 
 // What a paused ban list's row says, on a few lines: since when it is suspended or resuming, by

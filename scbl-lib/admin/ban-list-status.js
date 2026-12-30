@@ -1,25 +1,25 @@
-import { sequelize } from 'scbl-lib/db';
+import { sequelize } from '../db/index.js';
 import {
   isMissingTable,
   readPausedBanLists,
   readSettledPausedBanLists
-} from 'scbl-lib/db/ban-list-suspensions';
-import { BanListSync } from 'scbl-lib/db/importer-models';
-import { QueryTypes } from 'scbl-lib/db/sequelize';
-import { sourceKey } from 'scbl-lib/utils';
+} from '../db/ban-list-suspensions.js';
+import { BanListSync } from '../db/models/importer/index.js';
+import { QueryTypes } from '../db/sequelize.js';
+import { sourceKey } from '../utils/index.js';
 
 import UserError from './user-error.js';
 
-// What the ban importer's tables say about ban lists, which the bot reads here: whether each is
-// paused, how the importer last imported it, and the bans it holds back from removing. Until the
-// importer has made its tables, after it is deployed, they cannot be read, which the bot says. The
-// one thing the bot writes to them here is the mark on a list's BanListSyncs row that its source was
+// What the ban importer's tables say about ban lists, for an admin: whether each is paused, how the
+// importer last imported it, and the bans it holds back from removing. Until the importer has made
+// its tables, after it is deployed, they cannot be read, which the admin is told (NO_TABLES). The
+// one thing written to them here is the mark on a list's BanListSyncs row that its source was
 // changed (see markSourceChanged).
 
 export const NO_TABLES =
   'The ban importer has not created its tables yet, so this cannot be done until its next cycle has run.';
 
-// Pass on a missing table as the bot's answer, and other errors as they are.
+// Pass on a missing table as the answer for the admin, and other errors as they are.
 function tablesMissing(err) {
   if (isMissingTable(err)) throw new UserError(NO_TABLES);
   throw err;
@@ -40,11 +40,19 @@ export async function readQueueSkips(banListIDs) {
   return banListIDs.filter((id) => paused.has(id) && settled.includes(id));
 }
 
-// The paused row of one ban list, or null, failing with the bot's answer when the table is missing,
-// as the list cannot be paused or resumed then.
+// The paused row of one ban list, or null, failing with NO_TABLES when the table is missing, as the
+// list cannot be paused or resumed then.
 export async function readPause(banList) {
   const [row] = await readPausedBanLists({ banList, missingTable: 'throw' }).catch(tablesMissing);
   return row ?? null;
+}
+
+// How a paused ban list's row (see scbl-lib/db/ban-list-suspensions.js) is shown: suspended, as
+// its import is stopped and its bans count for nothing, or resuming, as it is imported again while
+// its bans still count for nothing, until the ban importer has caught up with it.
+export function pauseState(paused) {
+  if (!paused) return null;
+  return paused.resumedAt === null || paused.resumedAt === undefined ? 'suspended' : 'resuming';
 }
 
 const MARK_SOURCE_CHANGED = 'UPDATE BanListSyncs SET replacePending = 1 WHERE banList = ?';
@@ -72,7 +80,7 @@ const STORED = 'SELECT id, banList FROM Bans WHERE id IN (:banIds)';
 
 // The bans the ban importer holds back from removing the lists with these IDs, { waiting, held },
 // by ban list ID, as the importer counts them: only the records of bans the list still has. The
-// records of the bans /banlist update deleted with a new type or source stay until the importer has
+// records of the bans changeBanList deleted with a new type or source stay until the importer has
 // read the new source in full. A record's banId refers to Bans.id without a foreign key, so the two
 // are compared here, as the importer compares them, rather than joined on.
 async function readRemovals(banListIDs) {
@@ -104,7 +112,7 @@ async function readRemovals(banListIDs) {
 //   as when the source was changed back before the importer read the one it was changed to. The
 //   row then says the switch is still under way (replacePending), but its latest attempt is
 //   from before the list's type or source was last changed, by the list's updatedAt, which only
-//   /banlist update moves, and only with a new type or source, as a rename leaves it as it was;
+//   changeBanList moves, and only with a new type or source, as a rename leaves it as it was;
 // - 'replacing' when the row is of an attempt at the list's source since then, so its state and
 //   counts are of that source, but the importer has not finished switching it to that source
 //   (replacePending): its attempts failed, did not read all of the list, or could not remove the
@@ -124,7 +132,7 @@ function sourceChange(banList, row) {
 // their paused rows, their BanListSyncs rows, each with its sourceChange, and the bans held back
 // from removing them, { waiting, held } (see readRemovals). A list the importer has not read since
 // its type or source was changed has no removals: those it holds back are its old source's. Fails
-// with the bot's answer when the importer's tables are missing.
+// with NO_TABLES when the importer's tables are missing.
 export async function readStatus(banLists) {
   if (banLists.length === 0) return { paused: new Map(), syncs: new Map(), removals: new Map() };
   const banListIDs = banLists.map((banList) => banList.id);

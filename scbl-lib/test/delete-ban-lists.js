@@ -52,11 +52,11 @@ const context = vm.createContext({
   }
 });
 const dependencies = {
-  'scbl-lib/db': { sequelize },
-  'scbl-lib/db/models': models,
-  './format.js': { plural: (count, noun) => `${count} ${noun}${count === 1 ? '' : 's'}` }
+  '../db/index.js': { sequelize },
+  '../db/models/index.js': models,
+  './describe.js': { plural: (count, noun) => `${count} ${noun}${count === 1 ? '' : 's'}` }
 };
-const source = await readFile(new URL('../src/utils/delete-ban-lists.js', import.meta.url), 'utf8');
+const source = await readFile(new URL('../admin/delete-ban-lists.js', import.meta.url), 'utf8');
 const module = new vm.SourceTextModule(source, { context });
 await module.link((specifier) => {
   const exports = dependencies[specifier];

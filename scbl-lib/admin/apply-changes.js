@@ -1,4 +1,4 @@
-import { quote } from './format.js';
+import { quote } from './describe.js';
 
 // A value as the audit log gives it: none, or in quotes. A name is free text, so it is shown as
 // written (see quote), as the record it names is; a type, source or link is given as it is.

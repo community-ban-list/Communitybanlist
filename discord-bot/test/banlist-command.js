@@ -2,12 +2,14 @@ import assert from 'assert';
 import { readFile } from 'fs/promises';
 import vm from 'vm';
 
+import loadAdmin from '../../scbl-lib/test/helpers/load-admin.js';
 import sourceKey from '../../scbl-lib/utils/ban-list-source-key.js';
 import logText from '../../scbl-lib/utils/log-text.js';
 
 // Exercise /banlist update, remove, suspend, resume and status without Discord or a database. The
-// command and the helpers that change the database are the real ones; the database, the table of
-// paused lists, Discord and the source checks are stand-ins that record what is done.
+// command and scbl-lib's admin operations, which change the database, are the real ones; the
+// database, the table of paused lists, Discord and the source checks are stand-ins that record what
+// is done.
 const calls = [];
 const prompts = [];
 const replies = [];
@@ -215,9 +217,8 @@ const discord = {
   TimestampStyles: {}
 };
 
-class UserError extends Error {}
-
-const context = vm.createContext({});
+// scbl-lib's admin operations make a URL as they load.
+const context = vm.createContext({ URL });
 async function load(path, dependencies) {
   const source = await readFile(new URL(path, import.meta.url), 'utf8');
   const module = new vm.SourceTextModule(source, { context });
@@ -252,28 +253,33 @@ const database = {
   // the real logText, which keeps names in the log on one line and shown as written.
   'scbl-lib/utils': { logText, sourceKey }
 };
+// scbl-lib's admin operations get what else they import too, for those not used here.
+const admin = (
+  await loadAdmin(
+    {
+      ...database,
+      axios: { default: { create: () => ({}) } },
+      'scbl-lib/config': { BATTLEMETRICS_API_KEY: 'test-key' },
+      'scbl-lib/db/models': { ...database['scbl-lib/db/models'], ExportBanList: {} },
+      'scbl-lib/player-ids': { parseRemoteFile() {} },
+      'scbl-lib/utils': {
+        ...database['scbl-lib/utils'],
+        isSameBattlemetricsID() {},
+        normaliseBattlemetricsID() {}
+      }
+    },
+    context
+  )
+).namespace;
+const { UserError } = admin;
 const format = await load('../src/utils/format.js', {
   'discord.js': discord,
-  'scbl-lib/utils': database['scbl-lib/utils']
-});
-const deletion = await load('../src/utils/delete-ban-lists.js', {
-  ...database,
-  './format.js': format
-});
-const { default: applyChanges } = await load('../src/utils/apply-changes.js', {
-  './format.js': format
-});
-const status = await load('../src/utils/ban-list-status.js', {
-  ...database,
-  './user-error.js': { default: UserError }
+  'scbl-lib/admin': admin
 });
 
 const option = (value) => value;
 const utils = {
   ...format,
-  ...deletion,
-  ...status,
-  applyChanges,
   audit: (interaction, change) => audits.push(change),
   banListOption: option,
   banListSourceOption: option,
@@ -304,6 +310,7 @@ const utils = {
 const { default: command } = await load('../src/commands/banlist.js', {
   ...database,
   'discord.js': discord,
+  'scbl-lib/admin': admin,
   '../utils/index.js': utils
 });
 
@@ -821,7 +828,7 @@ assert.deepStrictEqual(replies[1], {
   ]
 });
 assert.ok(!calls.some(([call]) => ['begin', 'flags', 'suspend', 'resume', 'save'].includes(call)));
-const { readStatus } = status;
+const { readStatus } = admin;
 const read = await readStatus([record]);
 // Made in the module's context, so copied into this one to compare.
 assert.deepStrictEqual({ ...read.removals.get(5) }, { waiting: 2, held: 1 });
@@ -836,9 +843,9 @@ assert.strictEqual(format.describeImport(null), 'Not imported yet.');
 assert.strictEqual(format.describePause(null), 'Not paused: it is imported, and its bans count.');
 assert.deepStrictEqual(
   [
-    format.pauseState(null),
-    format.pauseState(paused()),
-    format.pauseState(paused({ resumedAt: SUSPENDED_AT }))
+    admin.pauseState(null),
+    admin.pauseState(paused()),
+    admin.pauseState(paused({ resumedAt: SUSPENDED_AT }))
   ],
   [null, 'suspended', 'resuming']
 );

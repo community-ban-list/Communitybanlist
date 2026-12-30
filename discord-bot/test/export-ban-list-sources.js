@@ -5,6 +5,7 @@ import vm from 'vm';
 import * as discord from 'discord.js';
 
 import * as playerIDs from '../../scbl-lib/player-ids.js';
+import loadAdmin from '../../scbl-lib/test/helpers/load-admin.js';
 import sourceKey from '../../scbl-lib/utils/ban-list-source-key.js';
 import isSameBattlemetricsID, {
   normaliseBattlemetricsID
@@ -13,8 +14,9 @@ import logText from '../../scbl-lib/utils/log-text.js';
 
 // Run the bot's commands without Discord, the database or BattleMetrics. Package imports are
 // replaced by the stand-ins below, and relative imports load the real files, once each, as Node
-// would. The modules run in this test's own context, so their errors and objects compare directly.
-// The IDs are compared with scbl-lib's real comparison, which the ban importer shares.
+// would, as do scbl-lib's admin operations, with the same stand-ins. The modules run in this test's
+// own context, so their errors and objects compare directly. The IDs are compared with scbl-lib's
+// real comparison, which the ban importer shares.
 const loaded = new Map();
 function moduleAt(url) {
   if (!loaded.has(url))
@@ -30,6 +32,7 @@ function linker(specifier, referencingModule) {
   if (specifier.startsWith('.'))
     return moduleAt(new URL(specifier, referencingModule.identifier).href);
 
+  if (specifier === 'scbl-lib/admin') return admin;
   const exports = stubs[specifier];
   assert.ok(exports, `Unexpected dependency: ${specifier}`);
   return new vm.SyntheticModule(Object.keys(exports), function () {
@@ -240,6 +243,7 @@ const stubs = {
   }
 };
 
+const admin = await loadAdmin(stubs);
 const { default: commands } = await load('../src/commands/index.js');
 const { checkBanListSource, checkBanListSourceUnused, parseBanListSource, UserError } =
   await load('../src/utils/index.js');

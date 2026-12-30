@@ -1,6 +1,21 @@
 import { AttachmentBuilder, escapeMarkdown, SlashCommandBuilder } from 'discord.js';
 
-import { sequelize } from 'scbl-lib/db';
+import {
+  checkBattlemetricsAccess,
+  checkTransfer,
+  describeExportBanList,
+  describeSteamUser,
+  formatBanListType,
+  hasBattlemetricsBanList,
+  keySees,
+  MAX_LISTS_PER_USER,
+  planOutsideLimitsRemoval,
+  plural,
+  readPaused,
+  removeExportBanList,
+  removeExportBanListsOutsideLimits,
+  transferExportBanList
+} from 'scbl-lib/admin';
 import { ExportBanList } from 'scbl-lib/db/models';
 import { isSteamID } from 'scbl-lib/player-ids';
 
@@ -8,35 +23,17 @@ import {
   audit,
   bold,
   confirm,
-  formatBanListType,
   listEmbed,
-  plural,
-  quote,
-  readPaused,
   ReplyUpdater,
   truncate,
   UserError
 } from '../utils/index.js';
 
-// Export ban lists are removed the way the website's Delete button removes them, with
-// ExportBanList's deleteExportBanList, and their owners are not told. Like the website, a removal
-// holds the list's deletion lock while it deletes the list (ExportBanList.whileDeleting), so the
-// two never delete a list at once, and meanwhile the website refuses changes to the list and a
-// transfer leaves it as it is. The lists outside today's limits are found with the website's own
-// rules and the EXPORT_* settings, through ExportBanList's checkLimits, so the bot needs the same
-// settings as the web server. A list given to another user changes only its owner, and neither
-// owner is told either.
-//
-// A removal does not wait for the ban importer, as the website's Delete button does not: what a
-// run, or a cycle of the importer service, does meanwhile to the list's export bans it could as
-// well have done just before the removal (see README.md). Before each request to BattleMetrics for
-// an export ban, the importer reads the export ban and its list again, so it adds no ban once the
-// list is gone, or no longer records its BattleMetrics ban list. Until the list is gone, it may
-// still delete a ban it recorded, as a deletion needs no ban list: that only takes CBL's own ban
-// off the ban list being removed. It never adds an invite or a subscriber, and a removal takes
-// those off the ban list before CBL's organisation leaves it, so a ban added meanwhile reaches no
-// one once the removal is done. And the export bans the importer works out for a list that is gone
-// cannot be saved, as their list must exist.
+// Export ban lists are removed, and given to other users, by scbl-lib's admin operations (see
+// remove-export-ban-lists.js and transfer-export-ban-list.js in scbl-lib/admin), which say how they
+// keep clear of the website and the ban importer. The lists outside today's limits are found with
+// the website's own rules and the EXPORT_* settings, so the bot needs the same settings as the web
+// server.
 
 const data = new SlashCommandBuilder()
   .setName('exportbanlist')
@@ -106,14 +103,7 @@ const COUNT_ERROR_LENGTH = 100;
 // before it is removed, so a list changed meanwhile is not removed as the preview showed it.
 const REVIEW_TIMEOUT = 5 * 60 * 1000;
 
-// The most export ban lists a user can have, as the website allows (hasRoomForList in
-// web-server/src/graphql-api/mutation/resolver.js). A transfer checks it again just before it is
-// made, with the new owner's lists locked, as the website locks them to create a list, so neither
-// transfers nor a list the new owner creates on the website at the same moment can take a user
-// past it.
-const MAX_LISTS_PER_USER = 4;
-
-// What happened on BattleMetrics, as deleteExportBanList gives it, for the log.
+// What happened on BattleMetrics, as the removal gives it, for the log.
 const OUTCOMES = {
   deleted: 'its BattleMetrics ban list was deleted',
   gone: 'BattleMetrics no longer had its ban list',
@@ -126,9 +116,6 @@ const NEVER_ENOUGH = {
   'one-ban': 'one ban must never be enough',
   none: 'any number of bans can be enough'
 };
-
-const hasBattlemetricsBanList = (exportBanList) =>
-  exportBanList.type === 'battlemetrics' && Boolean(exportBanList.battlemetricsID);
 
 // "1, 2 and 3".
 function joinList(items) {
@@ -150,60 +137,6 @@ function formatSteamUser(id, name) {
 // The list's owner, as formatSteamUser shows them.
 const formatOwner = (exportBanList) =>
   formatSteamUser(exportBanList.owner, exportBanList.SteamUser?.name);
-
-// Describe a Steam user for the audit log. Steam names are their users' to choose, so they are kept
-// on one line and shown as written (see quote), as ExportBanList's and the website's lines are.
-const describeSteamUser = (id, name) =>
-  name ? `Steam user ${quote(name)} (ID: ${id})` : `Steam user ${id}`;
-
-// Describe the list for the audit log, with the BattleMetrics ban list it records, or the one given.
-// Its name is its owner's to choose, so it is quoted as a Steam name is.
-function describeExportBanList(exportBanList, battlemetricsID = exportBanList.battlemetricsID) {
-  const battlemetrics = battlemetricsID ? `, BattleMetrics ID: ${battlemetricsID}` : '';
-  const owner = describeSteamUser(exportBanList.owner, exportBanList.SteamUser?.name);
-  const type = formatBanListType(exportBanList.type);
-  return `export ban list ${quote(exportBanList.name)} (ID: ${exportBanList.id}, ${type}${battlemetrics}) of ${owner}`;
-}
-
-// The BattleMetrics ban lists the given export ban lists record.
-const recordedBanLists = (exportBanLists) =>
-  exportBanLists
-    .filter(hasBattlemetricsBanList)
-    .map((exportBanList) => exportBanList.battlemetricsID);
-
-// The BattleMetrics ban lists all of CBL's export ban lists record.
-async function findRecordedBanLists() {
-  const exportBanLists = await ExportBanList.findAll({
-    attributes: ['id', 'type', 'battlemetricsID'],
-    where: { type: 'battlemetrics' }
-  });
-  return recordedBanLists(exportBanLists);
-}
-
-// Which BattleMetrics ban lists CBL's BattleMetrics API key can see, compared with those CBL's
-// export ban lists record (recorded). Deleting a list treats a ban list BattleMetrics does not know
-// as already gone, so with a key from an account outside CBL's organisation, a list would be
-// deleted while its ban list stayed on BattleMetrics. Gives { error } when BattleMetrics could not
-// be asked, and otherwise the IDs of the ban lists the key can see, how many ban lists the export
-// ban lists record, and how many of those it can see.
-async function checkBattlemetricsAccess(recorded) {
-  let visible;
-  try {
-    visible = await ExportBanList.findVisibleBattlemetricsBanLists();
-  } catch (error) {
-    return { error };
-  }
-  return {
-    visible,
-    recorded: recorded.length,
-    seen: recorded.filter((id) => visible.has(id)).length
-  };
-}
-
-// Whether CBL's BattleMetrics key could see the BattleMetrics ban list with this ID, as access
-// (from checkBattlemetricsAccess) gives it.
-const keySees = (battlemetricsID, access) =>
-  Boolean(battlemetricsID && access?.visible?.has(battlemetricsID));
 
 // "CBL's BattleMetrics key can see 2 of the 3 BattleMetrics ban lists CBL's export ban lists
 // record".
@@ -410,9 +343,7 @@ async function remove(interaction) {
   // Whether CBL's BattleMetrics key can see the list's ban list, so the admin knows before
   // confirming whether the removal can delete it. The list can be removed either way, as this is
   // how a list whose ban list BattleMetrics really no longer has is removed.
-  const access = hasBattlemetricsBanList(exportBanList)
-    ? await checkBattlemetricsAccess(await findRecordedBanLists())
-    : null;
+  const access = hasBattlemetricsBanList(exportBanList) ? await checkBattlemetricsAccess() : null;
   const paused = await readPausedIDs();
 
   const confirmed = await confirm(
@@ -426,14 +357,8 @@ async function remove(interaction) {
   );
   if (!confirmed) return;
 
-  // The list is deleted while the bot holds its deletion lock, as the website's Delete button does,
-  // so the two never delete a list at once, and meanwhile the website refuses changes to it and a
-  // transfer leaves it as it is. A list whose deletion lock is held already, as its owner is
-  // deleting it on the website or another removal is under way, is left as it is.
-  try {
-    await ExportBanList.whileDeleting(id, () => removeConfirmed(interaction, check, access));
-  } catch (error) {
-    if (error?.beingDeleted !== true) throw error;
+  const result = await removeExportBanList(exportBanList, access);
+  if (result.outcome === 'being_deleted') {
     await interaction.editReply({
       content: truncate(
         `Export ban list ${name} is already being deleted, so nothing was changed.`,
@@ -441,16 +366,9 @@ async function remove(interaction) {
       ),
       embeds: []
     });
+    return;
   }
-}
-
-// Remove the list the admin confirmed, while the bot holds its deletion lock (see remove), as it is
-// now, which its owner may have changed or deleted meanwhile.
-async function removeConfirmed(interaction, { exportBanList, players }, access) {
-  const { id } = exportBanList;
-  const name = formatName(exportBanList);
-  const current = await ExportBanList.findByPk(id);
-  if (!current) {
+  if (result.outcome === 'gone') {
     await interaction.editReply({
       content: `Export ban list ${name} no longer exists, so nothing was changed.`,
       embeds: []
@@ -458,19 +376,9 @@ async function removeConfirmed(interaction, { exportBanList, players }, access) 
     return;
   }
 
-  // The list read again has no Steam user with it, so ExportBanList's lines about the deletion get
-  // the owner's Steam name from the list as it was shown, unless someone else owns it now.
-  if (current.owner === exportBanList.owner) current.SteamUser = exportBanList.SteamUser;
-
-  // The ban list the removal deletes, which it clears from the list: the list's as it is now, which
-  // differs from the one shown only when the list was still being made.
-  const { battlemetricsID } = current;
-  const description = `${describeExportBanList(exportBanList, battlemetricsID)}, which had ${plural(players, 'player')}`;
-  let outcome;
-  try {
-    outcome = await current.deleteExportBanList();
-  } catch (error) {
-    const reason = failureReason(error);
+  const description = `${describeExportBanList(exportBanList, result.battlemetricsID)}, which had ${plural(check.players, 'player')}`;
+  if (result.outcome === 'failed') {
+    const reason = failureReason(result.error);
     audit(interaction, `could not remove ${description}: ${reason}`);
     await interaction.editReply({
       content: truncate(`Could not remove export ban list ${name}. ${reason}`, MESSAGE_LENGTH),
@@ -479,9 +387,8 @@ async function removeConfirmed(interaction, { exportBanList, players }, access) 
     return;
   }
 
-  // BattleMetrics not knowing the ban list only shows that it is gone when CBL's key could see it
-  // before the removal. Otherwise the key may just not see it, and it may still be there.
-  if (outcome === 'gone' && !keySees(battlemetricsID, access)) {
+  const { battlemetrics } = result;
+  if (battlemetrics === 'not_seen') {
     const reason = unseenReason(access);
     audit(
       interaction,
@@ -497,26 +404,27 @@ async function removeConfirmed(interaction, { exportBanList, players }, access) 
     return;
   }
 
-  audit(interaction, `removed ${description}: ${OUTCOMES[outcome] ?? outcome}.`);
-  let result = `Removed export ban list ${name}.`;
-  if (outcome === 'deleted')
-    result = `Removed export ban list ${name} and its BattleMetrics ban list.`;
-  else if (outcome === 'gone')
-    result += ' BattleMetrics no longer had its ban list, so there was nothing to delete there.';
-  else if (current.type === 'battlemetrics') result += ' It had no BattleMetrics ban list.';
-  await interaction.editReply({ content: truncate(result, MESSAGE_LENGTH), embeds: [] });
+  audit(interaction, `removed ${description}: ${OUTCOMES[battlemetrics]}.`);
+  let reply = `Removed export ban list ${name}.`;
+  if (battlemetrics === 'deleted')
+    reply = `Removed export ban list ${name} and its BattleMetrics ban list.`;
+  else if (battlemetrics === 'gone')
+    reply += ' BattleMetrics no longer had its ban list, so there was nothing to delete there.';
+  else if (exportBanList.type === 'battlemetrics') reply += ' It had no BattleMetrics ban list.';
+  await interaction.editReply({ content: truncate(reply, MESSAGE_LENGTH), embeds: [] });
 }
 
-// Why a list outside the limits is left as it is, or null when it can be removed.
-function leftReason(exportBanList, access) {
-  if (!hasBattlemetricsBanList(exportBanList)) return null;
-  if (!access) return 'its BattleMetrics ban list was not checked';
-  if (access.error) return 'BattleMetrics could not be asked about its ban list';
-  if (access.seen === 0) return "CBL's BattleMetrics key can see none of CBL's ban lists";
-  if (!keySees(exportBanList.battlemetricsID, access))
-    return "its BattleMetrics ban list is not among those CBL's BattleMetrics key can see";
-  return null;
-}
+// Why a list outside the limits is left as it is, by the reason the removal gives.
+const LEFT = {
+  access_not_checked: 'its BattleMetrics ban list was not checked',
+  access_unknown: 'BattleMetrics could not be asked about its ban list',
+  sees_none: "CBL's BattleMetrics key can see none of CBL's ban lists",
+  not_seen: "its BattleMetrics ban list is not among those CBL's BattleMetrics key can see",
+  gone: 'it no longer exists',
+  within_limits: "it is now within today's limits",
+  changed: 'it changed while it was being checked',
+  being_deleted: 'it is already being deleted'
+};
 
 function describeAccess(access, left) {
   if (!access) return '';
@@ -535,7 +443,7 @@ function previewLine({ check, left }) {
   const { exportBanList, players } = check;
   const type = formatBanListType(exportBanList.type);
   const reason = escapeMarkdown(truncate(describeProblems(check), REASON_LENGTH));
-  const leftText = left ? ` **Left:** ${escapeMarkdown(left)}.` : '';
+  const leftText = left ? ` **Left:** ${escapeMarkdown(LEFT[left])}.` : '';
   return `${formatName(exportBanList)} · ${type} · owner ${formatOwner(exportBanList)} · ${plural(players, 'player')}${describeRecount(check)}\n↳ ${reason}${leftText}`;
 }
 
@@ -554,7 +462,7 @@ function previewFileEntry({ check, left }) {
   if (exportBanList.type === 'battlemetrics')
     lines.push(`  BattleMetrics ban list: ${exportBanList.battlemetricsID || 'none'}`);
   lines.push(`  Outside the limits: ${describeProblems(check)}`);
-  lines.push(left ? `  Left as it is: ${left}.` : '  To be removed.');
+  lines.push(left ? `  Left as it is: ${LEFT[left]}.` : '  To be removed.');
   return lines.join('\n');
 }
 
@@ -653,144 +561,54 @@ function describeUncounted(lists, checkedAt) {
   );
 }
 
+// Why a list outside the limits could not be removed, by the stage it failed at.
+function describeFailure({ stage, error }) {
+  if (stage === 'check') return `It could not be checked again: ${error.message}`;
+  if (stage === 'lock') return `Its deletion lock could not be taken: ${error.message}`;
+  return failureReason(error);
+}
+
 // What happened to a list in the removal.
-function describeResult({ status, outcome, reason }) {
-  if (status === 'failed') return `failed: ${reason}`;
-  if (status === 'skipped') return `not removed, as ${reason}`;
-  if (outcome === 'deleted') return 'removed, with its BattleMetrics ban list';
-  if (outcome === 'gone') return 'removed; BattleMetrics no longer had its ban list';
+function describeResult(result) {
+  if (result.outcome === 'failed') return `failed: ${describeFailure(result)}`;
+  if (result.outcome === 'left') return `not removed, as ${LEFT[result.reason]}`;
+  if (result.battlemetrics === 'deleted') return 'removed, with its BattleMetrics ban list';
+  if (result.battlemetrics === 'gone') return 'removed; BattleMetrics no longer had its ban list';
   return 'removed; there was nothing to delete on BattleMetrics';
 }
 
-// A list that could not be checked again just before its removal, which is left, as failed.
-function notCheckedAgain(check, error) {
-  return { check, status: 'failed', reason: `It could not be checked again: ${error.message}` };
+// Describe a list in the removal for the audit log: with its players and the BattleMetrics ban list
+// it recorded before, once its deletion was started, which clears that from it.
+function describeAttempt({ check, outcome, stage, battlemetricsID }) {
+  if (outcome !== 'removed' && stage !== 'deletion')
+    return describeExportBanList(check.exportBanList);
+  return `${describeExportBanList(check.exportBanList, battlemetricsID)}, outside today's limits with ${plural(check.players, 'player')}${describeRecount(check)}`;
 }
 
-// Remove one list outside the limits, as it is now: it is read and checked again first, as its
-// owner may have changed or deleted it since the preview. Gives what happened, with the list
-// described for the log as it was before it was removed, as removing it clears its BattleMetrics ID.
-async function removeOne(check, access) {
-  let current;
-  try {
-    ({
-      lists: [current]
-    } = await ExportBanList.checkLimits({
-      ids: [check.exportBanList.id],
-      keepRecountErrors: true
-    }));
-  } catch (error) {
-    // Reading it failed, so it is left.
-    return notCheckedAgain(check, error);
-  }
-  if (!current) return { check, status: 'skipped', reason: 'it no longer exists' };
-  if (current.problems.length === 0) {
-    // Its players could not be counted by its settings now, and it is within the points rules, so
-    // whether it is still over its type's cap is not known, and it is left. One that breaks the
-    // points rules, which need no count, is removed all the same.
-    if (current.recountError) return notCheckedAgain(current, current.recountError);
-    // It is within the limits now, as its owner has changed it, or with no change to it, e.g. as
-    // the importer has updated its export bans since a ban list was paused, which leaves that ban
-    // list's bans out of them. The summary counts such lists apart (withinLimits).
-    return {
-      check: current,
-      status: 'skipped',
-      reason: "it is now within today's limits",
-      withinLimits: true
-    };
-  }
-  const left = leftReason(current.exportBanList, access);
-  if (left) return { check: current, status: 'skipped', reason: left };
-
-  // From here until the list is gone, the bot holds its deletion lock, as the website's Delete
-  // button does, so the two never delete a list at once, and meanwhile the website refuses changes
-  // to it and a transfer leaves it as it is. A list whose deletion lock is held already, as its
-  // owner is deleting it on the website or another removal is under way, is left as it is. The
-  // lock is taken once the list has been checked, so the website is not held up while its players
-  // are counted again. A lock that cannot be taken, e.g. as its connection cannot be opened, leaves
-  // the list as it is, as failed.
-  let locked = false;
-  try {
-    return await ExportBanList.whileDeleting(current.exportBanList.id, () => {
-      locked = true;
-      return removeUnchanged(current);
-    });
-  } catch (error) {
-    if (error?.beingDeleted === true)
-      return {
-        check: current,
-        status: 'skipped',
-        reason: 'it is already being deleted',
-        beingDeleted: true
-      };
-    if (!locked)
-      return {
-        check: current,
-        status: 'failed',
-        reason: `Its deletion lock could not be taken: ${error.message}`
-      };
-    return { check: current, status: 'failed', reason: failureReason(error) };
-  }
-}
-
-// Remove a list outside the limits that was just checked again, as current gives it, while the bot
-// holds its deletion lock (see removeOne), unless it has changed since. Checking the list takes a
-// moment, longer when its players are counted again, and its owner may have changed it on the
-// website meanwhile, so it is read once more, with its row locked, which waits for a change the
-// website is saving, and left if it has changed since it was checked. From then on the website
-// refuses changes to it, as the bot holds its deletion lock.
-async function removeUnchanged(current) {
-  let change;
-  try {
-    change = await ExportBanList.changeSince(current);
-  } catch (error) {
-    return notCheckedAgain(current, error);
-  }
-  if (change === 'deleted')
-    return { check: current, status: 'skipped', reason: 'it no longer exists' };
-  if (change)
-    return { check: current, status: 'skipped', reason: 'it changed while it was being checked' };
-
-  const description = `${describeExportBanList(current.exportBanList)}, outside today's limits with ${plural(current.players, 'player')}${describeRecount(current)}`;
-  try {
-    // ExportBanList's lines are important, as the removal's own are, so they reach the log channel
-    // in order with them, never after the summary.
-    const outcome = await current.exportBanList.deleteExportBanList({ important: true });
-    return { check: current, status: 'removed', outcome, description };
-  } catch (error) {
-    return { check: current, status: 'failed', reason: failureReason(error), description };
-  }
-}
-
-// How many lists ended each way. Of the lists not removed (skipped), withinLimits counts those left
-// as they are now within today's limits, and beingDeleted those left as their deletion lock was
-// held already.
+// How many lists ended each way. Of the lists left as they were (left), withinLimits counts those
+// now within today's limits, and beingDeleted those whose deletion lock was held already.
 function countResults(results) {
-  const counts = {
-    removed: 0,
-    deleted: 0,
-    gone: 0,
-    none: 0,
-    failed: 0,
-    skipped: 0,
-    withinLimits: 0,
-    beingDeleted: 0
+  const count = (matches) => results.filter(matches).length;
+  const removed = (battlemetrics) =>
+    count((result) => result.outcome === 'removed' && result.battlemetrics === battlemetrics);
+  return {
+    removed: count(({ outcome }) => outcome === 'removed'),
+    deleted: removed('deleted'),
+    gone: removed('gone'),
+    none: removed('none'),
+    failed: count(({ outcome }) => outcome === 'failed'),
+    left: count(({ outcome }) => outcome === 'left'),
+    withinLimits: count(({ reason }) => reason === 'within_limits'),
+    beingDeleted: count(({ reason }) => reason === 'being_deleted')
   };
-  for (const { status, outcome, withinLimits, beingDeleted } of results) {
-    counts[status]++;
-    if (status === 'removed') counts[outcome in OUTCOMES ? outcome : 'none']++;
-    if (withinLimits) counts.withinLimits++;
-    if (beingDeleted) counts.beingDeleted++;
-  }
-  return counts;
 }
 
 function describeProgress(total, results) {
-  const { removed, failed, skipped } = countResults(results);
+  const { removed, failed, left } = countResults(results);
   const parts = [
     removed > 0 && `${removed} removed`,
     failed > 0 && `${failed} failed`,
-    skipped > 0 && `${skipped} not removed`
+    left > 0 && `${left} not removed`
   ].filter(Boolean);
   return `Removing ${plural(total, 'export ban list')} outside today's limits: ${results.length} done${parts.length > 0 ? ` (${parts.join(', ')})` : ''}.\nThis reply can only be updated for 15 minutes after the command, so each result and the summary also go to the CBL log channel.`;
 }
@@ -808,7 +626,7 @@ function describeSummary(total, results, notTried, left) {
   // e.g. when the importer has updated their export bans since a ban list was paused, so they are
   // counted apart from those that changed or no longer exist, and so are those already being
   // deleted.
-  const changed = counts.skipped - counts.withinLimits - counts.beingDeleted;
+  const changed = counts.left - counts.withinLimits - counts.beingDeleted;
   const others = [
     counts.failed > 0 && `${counts.failed.toLocaleString('en-US')} failed.`,
     counts.withinLimits > 0 &&
@@ -852,7 +670,6 @@ async function removeAllOutsideLimits(interaction) {
   const limitsUsed = [describeLimits(limits), describePaused(await readPausedIDs())]
     .filter(Boolean)
     .join('\n');
-  const outside = lists.filter((check) => check.problems.length > 0);
   const unchecked = lists.filter((check) => !check.checked);
   const uncheckedNote =
     unchecked.length > 0
@@ -860,7 +677,8 @@ async function removeAllOutsideLimits(interaction) {
       : '';
   const uncounted = describeUncounted(lists, checkedAt);
   const listNotes = [uncounted, describeUpdating(lists, checkedAt)];
-  if (outside.length === 0) {
+  const { plan, access } = await planOutsideLimitsRemoval(lists);
+  if (plan.length === 0) {
     // With lists that could not be counted, it is not known that none is outside the limits.
     const none = uncounted.note
       ? "No export ban list was found outside today's limits"
@@ -871,31 +689,23 @@ async function removeAllOutsideLimits(interaction) {
     return;
   }
 
-  // BattleMetrics is only asked which ban lists CBL's key can see when a list to remove has one.
-  // The key must see some of the ban lists all of CBL's lists record, and each list's own.
-  const access = outside.some(({ exportBanList }) => hasBattlemetricsBanList(exportBanList))
-    ? await checkBattlemetricsAccess(
-        recordedBanLists(lists.map(({ exportBanList }) => exportBanList))
-      )
-    : null;
-  const plan = outside.map((check) => ({ check, left: leftReason(check.exportBanList, access) }));
   const removable = plan.filter((item) => !item.left).map((item) => item.check);
   const left = plan.length - removable.length;
 
-  const title = `Export ban lists outside today's limits (${outside.length})`;
+  const title = `Export ban lists outside today's limits (${plan.length})`;
   const preview = entriesMessage(
     title,
     plan.map(previewLine),
     'export-ban-lists-outside-limits.txt',
     [
-      `Export ban lists outside today's limits, checked ${checkedAt}: ${outside.length}`,
+      `Export ban lists outside today's limits, checked ${checkedAt}: ${plan.length}`,
       limitsUsed,
       '',
       ...plan.map(previewFileEntry)
     ].join('\n')
   );
   const notes = [describeAccess(access, left), limitsUsed].filter(Boolean).join('\n');
-  const found = `**${plural(outside.length, 'export ban list')} ${outside.length === 1 ? 'is' : 'are'} outside today's limits.**`;
+  const found = `**${plural(plan.length, 'export ban list')} ${plan.length === 1 ? 'is' : 'are'} outside today's limits.**`;
 
   if (removable.length === 0) {
     const reply = withListNotes(
@@ -911,7 +721,7 @@ async function removeAllOutsideLimits(interaction) {
   }
 
   let which = `${removable.length} of them`;
-  if (removable.length === outside.length) which = outside.length === 1 ? 'it' : 'them';
+  if (removable.length === plan.length) which = plan.length === 1 ? 'it' : 'them';
   const question = withListNotes(
     `${found} Remove ${which}? This deletes each list with its export bans and configs, and a BattleMetrics list's ban list on BattleMetrics, which the organisations subscribed to it lose. Their owners are not told.${uncheckedNote}\n${notes}`,
     listNotes
@@ -933,38 +743,41 @@ async function removeAllOutsideLimits(interaction) {
   // Removing a BattleMetrics list takes several requests within the bot's BattleMetrics budget, so
   // the removal can outlast the 15 minutes for which Discord lets the reply be edited. So each
   // list's result and the summary also go to the log channel, all as important lines, as the
-  // start is and as ExportBanList's lines about each deletion are (see removeOne). Lines of the
-  // same importance reach the channel in the order they were logged, so the summary never goes
-  // ahead of a result still waiting to be sent, and none is dropped for other lines.
+  // start is and as ExportBanList's lines about each deletion are (see
+  // removeExportBanListsOutsideLimits in scbl-lib/admin). Lines of the same importance reach the
+  // channel in the order they were logged, so the summary never goes ahead of a result still
+  // waiting to be sent, and none is dropped for other lines.
   const reply = new ReplyUpdater(interaction);
   reply.update({ content: describeProgress(removable.length, []) });
 
   const results = [];
-  let stopped = null;
-  for (const check of removable) {
-    const result = await removeOne(check, access);
+  for await (const result of removeExportBanListsOutsideLimits(removable, access)) {
     results.push(result);
-    const description = result.description ?? describeExportBanList(result.check.exportBanList);
-    if (result.status === 'removed')
-      audit(interaction, `removed ${description}: ${OUTCOMES[result.outcome] ?? result.outcome}.`, {
+    if (result.outcome === 'removed')
+      audit(interaction, `removed ${describeAttempt(result)}: ${OUTCOMES[result.battlemetrics]}.`, {
         important: true
       });
-    else if (result.status === 'failed')
-      audit(interaction, `could not remove ${description}: ${result.reason}`, { important: true });
+    else if (result.outcome === 'failed')
+      audit(
+        interaction,
+        `could not remove ${describeAttempt(result)}: ${describeFailure(result)}`,
+        {
+          important: true
+        }
+      );
     reply.update({ content: describeProgress(removable.length, results) });
-
-    // BattleMetrics listed the list's ban list when the removal started, so its being gone now
-    // means the ban list was deleted meanwhile, or CBL's key lost its access to CBL's ban lists.
-    // Then every list after it would be deleted while its ban list stayed on BattleMetrics, so the
-    // removal stops for the admin to look.
-    if (result.outcome === 'gone') {
-      stopped = `Stopped after #${result.check.exportBanList.id}, as BattleMetrics no longer had its ban list, which it listed when the removal started. CBL's BattleMetrics key may have lost its access, so check BATTLEMETRICS_API_KEY and BATTLEMETRICS_ORGANIZATION before running the command again.`;
-      break;
-    }
   }
 
+  // The removal stops after a list whose ban list is gone (see removeExportBanListsOutsideLimits in
+  // scbl-lib/admin).
+  const last = results.at(-1);
+  const stopped =
+    last.battlemetrics === 'gone'
+      ? `Stopped after #${last.check.exportBanList.id}, as BattleMetrics no longer had its ban list, which it listed when the removal started. CBL's BattleMetrics key may have lost its access, so check BATTLEMETRICS_API_KEY and BATTLEMETRICS_ORGANIZATION before running the command again.`
+      : null;
+
   const notTried = removable.slice(results.length);
-  const summary = describeSummary(outside.length, results, notTried.length, left);
+  const summary = describeSummary(plan.length, results, notTried.length, left);
   const logged = `${summary.charAt(0).toLowerCase()}${summary.slice(1)}`;
   audit(interaction, `${logged}${stopped ? ` ${stopped}` : ''}`, { important: true });
 
@@ -973,7 +786,7 @@ async function removeAllOutsideLimits(interaction) {
     ...notTried.map((check) => [check.exportBanList, 'not tried, as the removal stopped']),
     ...plan
       .filter((item) => item.left)
-      .map((item) => [item.check.exportBanList, `left: ${item.left}`])
+      .map((item) => [item.check.exportBanList, `left: ${LEFT[item.left]}`])
   ];
   await reply.finish({
     content: truncate(`${summary}${stopped ? `\n${stopped}` : ''}`, MESSAGE_LENGTH),
@@ -1035,72 +848,21 @@ function transferEmbed(check, newOwner, listCount, paused = []) {
   );
 }
 
-// Give the list to the new owner, as the admin confirmed it, if that can still be done: the list
-// and the new owner's lists are read again first, as the list may have been deleted or given to
-// someone else meanwhile, or its deletion may have started, on the website or by a removal here,
-// and the new owner may have made lists of their own. Gives null once the list is theirs, or why it
-// was left as it is.
-//
-// The website changes lists from its own process, so the transfer is one short transaction that
-// locks what it reads: the new owner's lists first (ExportBanList.lockListsOf), as a creation on
-// the website locks its user's lists, so a list they create on the website meanwhile waits for the
-// transfer, or the transfer for it, and is counted, and then the list itself, so a change its owner
-// is saving on the website lands before the transfer or not at all. A few of these can still meet
-// in a deadlock, such as a list its old owner creates at the same moment, which
-// ExportBanList.inTransaction runs again (see there). A list being deleted, on the website or by a
-// removal here, which holds its deletion lock, is left as it is, as the deletion goes on.
-function transferIfUnchanged(exportBanList, newOwner) {
-  const name = formatName(exportBanList);
-  const to = formatSteamUser(newOwner.id, newOwner.name);
-  return ExportBanList.inTransaction(async (transaction) => {
-    const listCount = await ExportBanList.lockListsOf(newOwner.id, { transaction });
-    const current = await ExportBanList.findByPk(exportBanList.id, { lock: true, transaction });
-    if (!current) return `Export ban list ${name} no longer exists`;
-    if (current.owner === newOwner.id) return `Export ban list ${name} already belongs to ${to}`;
-    if (current.owner !== exportBanList.owner)
-      return `Export ban list ${name} now belongs to \`${current.owner}\`, not ${formatOwner(exportBanList)} as shown`;
-    if (await ExportBanList.isBeingDeleted(exportBanList.id, { transaction }))
-      return `Export ban list ${name} is being deleted`;
-    if (listCount >= MAX_LISTS_PER_USER)
-      return `${to} now has ${plural(listCount, 'export ban list')}, and the website lets a user have at most ${MAX_LISTS_PER_USER}`;
-
-    // Only the owner is written, and only while the list still has the owner shown.
-    const [updated] = await ExportBanList.update(
-      { owner: newOwner.id },
-      { where: { id: exportBanList.id, owner: exportBanList.owner }, transaction }
-    );
-    return updated === 0 ? `Export ban list ${name} changed as it was being transferred` : null;
-  });
+// Why a transfer the admin confirmed left the list as it is, by its result.
+function describeNotTransferred({ outcome, owner, listCount }, exportBanList, to) {
+  const list = `Export ban list ${formatName(exportBanList)}`;
+  if (outcome === 'gone') return `${list} no longer exists`;
+  if (outcome === 'already_theirs') return `${list} already belongs to ${to}`;
+  if (outcome === 'other_owner')
+    return `${list} now belongs to \`${owner}\`, not ${formatOwner(exportBanList)} as shown`;
+  if (outcome === 'being_deleted') return `${list} is being deleted`;
+  if (outcome === 'no_room')
+    return `${to} now has ${plural(listCount, 'export ban list')}, and the website lets a user have at most ${MAX_LISTS_PER_USER}`;
+  return `${list} changed as it was being transferred`;
 }
 
-// The last transfer, which the next waits for. The bot makes one transfer at a time, from reading
-// the list and the new owner's lists again to writing the owner, so two confirmed at the same time
-// cannot both find that the new owner has room for another list. The bot runs as a single process,
-// so this is kept in memory, as the website keeps each user's changes in order (guard-changes.js
-// in web-server/src/graphql-api/mutation).
-let lastTransfer = Promise.resolve();
-
-// Make a transfer once the last one has finished, whether or not that succeeded.
-function afterLastTransfer(makeTransfer) {
-  const result = lastTransfer.then(makeTransfer);
-  lastTransfer = result.catch(() => {});
-  return result;
-}
-
-// Give an export ban list to another Steam user. Only its owner changes, and the website reads a
-// list's owner from the database on every request, so from then on the new owner sees the list,
-// with its Discord webhook and BattleMetrics invite, and can change or delete it, and the old
-// owner no longer can.
-//
-// A transfer does not wait for the ban importer either: nothing the importer or the exports do
-// reads or writes a list's owner, so a run goes on the same whoever owns the list.
-// Like a list created on the website, the transfer can wait for rows a run has locked, such as the
-// new owner's Steam user while the run recalculates every player's reputation, which can take most
-// of a minute after a big import, and transfers confirmed meanwhile wait for it in turn. It waits
-// for that before it locks any list, so changes to lists on the website are not held up behind it.
-// If MySQL gives up waiting, nothing is changed, and the admin is told to try again. It also waits
-// for a change being saved on the website to the list or the new owner's lists, which takes a
-// moment (see transferIfUnchanged).
+// Give an export ban list to another Steam user (see transferExportBanList). If MySQL gives up
+// waiting for the rows it needs, nothing is changed, and the admin is told to try again.
 async function transfer(interaction) {
   const id = interaction.options.getInteger('id', true);
   const owner = parseSteamID(interaction.options.getString('owner', true));
@@ -1113,23 +875,16 @@ async function transfer(interaction) {
   const { exportBanList } = check;
   const name = formatName(exportBanList);
   const from = formatOwner(exportBanList);
-  if (exportBanList.owner === owner)
-    throw new UserError(`Export ban list ${name} already belongs to ${from}.`);
 
-  // A list's owner must be one of CBL's Steam users. A player's first sign-in to the website adds
-  // them, and so does the ban importer for each player on a ban list, so whether the new owner has
-  // signed in is shown too. The model is taken from sequelize.models, as checkLimits takes it, so
-  // the bot imports no more models by name than its tests stand in for.
-  const newOwner = await sequelize.models.SteamUser.findByPk(owner, {
-    attributes: ['id', 'name', 'isSCBLUser']
-  });
-  if (!newOwner)
+  const { outcome, newOwner, listCount } = await checkTransfer(exportBanList, owner);
+  if (outcome === 'already_theirs')
+    throw new UserError(`Export ban list ${name} already belongs to ${from}.`);
+  if (outcome === 'unknown_user')
     throw new UserError(
       `CBL has no Steam user with ID \`${owner}\`. The new owner must sign in to the website once first, which adds them.`
     );
   const to = formatSteamUser(newOwner.id, newOwner.name);
-  const listCount = await ExportBanList.count({ where: { owner } });
-  if (listCount >= MAX_LISTS_PER_USER)
+  if (outcome === 'no_room')
     throw new UserError(
       `${to} already has ${plural(listCount, 'export ban list')}, and the website lets a user have at most ${MAX_LISTS_PER_USER}. One of them must be removed before they can be given another.`
     );
@@ -1147,22 +902,16 @@ async function transfer(interaction) {
   );
   if (!confirmed) return;
 
-  let left;
-  try {
-    left = await afterLastTransfer(() => transferIfUnchanged(exportBanList, newOwner));
-  } catch (error) {
-    // MySQL could not make the transfer, as other changes held the rows it needed (see
-    // ExportBanList.inTransaction). Nothing was changed, so the admin is told plainly, to try again.
-    if (error?.busy === true)
-      throw new UserError(
-        truncate(
-          `Export ban list ${name} was not transferred, as the database was busy with other changes, so nothing was changed. Try again in a minute.`,
-          MESSAGE_LENGTH
-        )
-      );
-    throw error;
-  }
-  if (left) {
+  const result = await transferExportBanList(exportBanList, newOwner.id);
+  if (result.outcome === 'busy')
+    throw new UserError(
+      truncate(
+        `Export ban list ${name} was not transferred, as the database was busy with other changes, so nothing was changed. Try again in a minute.`,
+        MESSAGE_LENGTH
+      )
+    );
+  if (result.outcome !== 'transferred') {
+    const left = describeNotTransferred(result, exportBanList, to);
     await interaction.editReply({
       content: truncate(`${left}, so nothing was changed.`, MESSAGE_LENGTH),
       embeds: []

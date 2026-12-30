@@ -1,7 +1,7 @@
-import { sequelize } from 'scbl-lib/db';
-import { Ban, BanList, ExportBanListConfig } from 'scbl-lib/db/models';
+import { sequelize } from '../db/index.js';
+import { Ban, BanList, ExportBanListConfig } from '../db/models/index.js';
 
-import { plural } from './format.js';
+import { plural } from './describe.js';
 
 // MySQL's error numbers for a deadlock and a lock wait timeout. A transaction that ends in one of
 // them, e.g. as the ban importer was writing the same players, is rolled back as a whole, so it can

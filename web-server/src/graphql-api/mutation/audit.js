@@ -87,7 +87,7 @@ const VALUES = [
 ];
 
 // The values a change to a list changed, each as "old → new", as the Discord bot gives its
-// changes (discord-bot/src/utils/apply-changes.js), from the list before and after it. A Discord
+// changes (scbl-lib/admin/apply-changes.js), from the list before and after it. A Discord
 // webhook is only said to be set or not, or changed.
 export function describeChanges(before, after) {
   const changes = VALUES.filter(([field]) => before[field] !== after[field]).map(

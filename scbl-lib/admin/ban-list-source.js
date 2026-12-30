@@ -1,10 +1,13 @@
 import axios from 'axios';
 
-import { BATTLEMETRICS_API_KEY } from 'scbl-lib/config';
-import { parseRemoteFile } from 'scbl-lib/player-ids';
-import { isSameBattlemetricsID, normaliseBattlemetricsID } from 'scbl-lib/utils';
+import { BATTLEMETRICS_API_KEY } from '../config.js';
+import { BanList, ExportBanList, Organisation } from '../db/models/index.js';
+import { Op } from '../db/sequelize.js';
+import { parseRemoteFile } from '../player-ids.js';
+import { isSameBattlemetricsID, normaliseBattlemetricsID } from '../utils/index.js';
 
-import { plural } from './format.js';
+import { plural } from './describe.js';
+import { PLAIN_STYLE } from './style.js';
 import UserError from './user-error.js';
 
 const CHECK_TIMEOUT = 30 * 1000;
@@ -26,13 +29,13 @@ function describeRequestError(err) {
 }
 
 // Validate a ban list source for the type and normalise it to what the ban importer expects.
-export function parseBanListSource(type, input) {
+export function parseBanListSource(type, input, { style = PLAIN_STYLE } = {}) {
   const source = input.trim();
 
   if (type === 'remote') {
     if (!URL.canParse(source) || !['http:', 'https:'].includes(new URL(source).protocol))
       throw new UserError(
-        'Remote ban list sources must be a link, e.g. `https://example.com/bans.txt`.'
+        `Remote ban list sources must be a link, e.g. ${style.code('https://example.com/bans.txt')}.`
       );
     return source;
   }
@@ -56,12 +59,53 @@ export function parseBanListSource(type, input) {
   throw new UserError(`Unsupported ban list type "${type}".`);
 }
 
-// Fetch the ban list the way the ban importer does and describe what was found.
-export async function checkBanListSource(type, source) {
-  return type === 'battlemetrics' ? checkBattlemetricsSource(source) : checkRemoteSource(source);
+// CBL's own BattleMetrics export ban lists can be read like a partner's ban list, but importing one
+// would feed the players CBL exports back in as new bans, which keeps them on the export ban lists.
+// The IDs are compared ignoring case, hyphens and spaces, as the ban importer compares them.
+async function checkNotExportBanList(source) {
+  const exportBanLists = await ExportBanList.findAll({
+    attributes: ['id', 'battlemetricsID'],
+    where: { battlemetricsID: { [Op.ne]: null } }
+  });
+  const exportBanList = exportBanLists.find(({ battlemetricsID }) =>
+    isSameBattlemetricsID(battlemetricsID, source)
+  );
+  if (!exportBanList) return;
+
+  throw new UserError(
+    `That source is one of CBL's own export ban lists (#${exportBanList.id}), not a partner's ban list. Importing it would feed the players CBL exports back in as new bans.`
+  );
 }
 
-async function checkRemoteSource(source) {
+// Refuse a source that another ban list already uses, any for a new list, or any but the one being
+// changed (banList), or that is one of CBL's own export ban lists. Importing the same source twice
+// would count each of its bans twice. These checks are always made, also for a source saved without
+// checkBanListSource's test fetch.
+export async function checkBanListSourceUnused(
+  type,
+  source,
+  { banList = null, style = PLAIN_STYLE } = {}
+) {
+  if (type === 'battlemetrics') await checkNotExportBanList(source);
+
+  const where = { type, source };
+  if (banList) where.id = { [Op.ne]: banList.id };
+
+  const existing = await BanList.findOne({ where, include: [Organisation] });
+  if (!existing) return;
+
+  const usedBy = `${style.bold(existing.Organisation.name)} / ${style.bold(existing.name)}`;
+  throw new UserError(`That source is already used by ${usedBy} (#${existing.id}).`);
+}
+
+// Fetch the ban list the way the ban importer does and describe what was found.
+export async function checkBanListSource(type, source, { style = PLAIN_STYLE } = {}) {
+  return type === 'battlemetrics'
+    ? checkBattlemetricsSource(source, style)
+    : checkRemoteSource(source, style);
+}
+
+async function checkRemoteSource(source, style) {
   let data;
   try {
     ({ data } = await axios.get(source, {
@@ -74,9 +118,9 @@ async function checkRemoteSource(source) {
   }
 
   // The file is read by the ban importer's own rule. A blank file is a list with no bans, which may
-  // be meant, so skip_check saves it. Any other file with no bans, such as an error page, or one of
-  // EOS IDs only, the importer would fail on every cycle, so the check says why in its words, and
-  // does not suggest skip_check.
+  // be meant, so the error suggests saving it without checking it. Any other file with no bans, such
+  // as an error page, or one of EOS IDs only, the importer would fail on every cycle, so the check
+  // says why in its words, and does not suggest that.
   const { bans, problem } = parseRemoteFile(data);
   if (problem)
     throw new UserError(
@@ -84,7 +128,7 @@ async function checkRemoteSource(source) {
     );
   if (bans.length === 0)
     throw new UserError(
-      'Fetched the link, but the file is empty. Use `skip_check` if the list is meant to be empty.'
+      `Fetched the link, but the file is empty. Use ${style.skipCheck} if the list is meant to be empty.`
     );
 
   return `Found ${plural(bans.length, 'ban')}.`;
@@ -94,7 +138,7 @@ async function checkRemoteSource(source) {
 // says that GET /bans hides expired bans unless filter[expired] is true, although without the
 // filter it gives them too, so the filter is sent, and a list whose bans have all expired is not
 // taken for an empty one.
-async function checkBattlemetricsSource(source) {
+async function checkBattlemetricsSource(source, style) {
   let data;
   try {
     ({ data } = await battlemetrics.get('bans', {
@@ -110,9 +154,9 @@ async function checkBattlemetricsSource(source) {
 
   // The ban importer, with its count check on, as by default, fails a read that gives no count of
   // the list's bans, whether it gives bans or not, as it cannot check that the read got every ban,
-  // so a list with no count is refused in the importer's words, without suggesting skip_check. A
-  // count that is missing, or not a whole number of 0 or more, is no count, as the importer reads
-  // it. BattleMetrics answers a list that CBL may see, but not its bans, with no bans that it still
+  // so a list with no count is refused in the importer's words, without suggesting to save it
+  // without checking it. A count that is missing, or not a whole number of 0 or more, is no count,
+  // as the importer reads it. BattleMetrics answers a list that CBL may see, but not its bans, with no bans that it still
   // counts. The importer fails such a list as one CBL cannot read, as it has not emptied, so it is
   // refused in its words too. Only a list that gives no bans and counts none is empty.
   const bans = Array.isArray(data?.data) ? data.data : [];
@@ -127,7 +171,7 @@ async function checkBattlemetricsSource(source) {
     );
   if (bans.length === 0)
     throw new UserError(
-      "Found no bans on the BattleMetrics ban list. Check the ID and that the CBL BattleMetrics organisation has accepted the list's invite, or use `skip_check` if the list is meant to be empty."
+      `Found no bans on the BattleMetrics ban list. Check the ID and that the CBL BattleMetrics organisation has accepted the list's invite, or use ${style.skipCheck} if the list is meant to be empty.`
     );
 
   // The list's name helps confirm the right list was used, but is not needed to import it. It is
@@ -143,7 +187,10 @@ async function checkBattlemetricsSource(source) {
     ? `Found ${count} on the BattleMetrics ban list "${name}".`
     : `Found ${count}.`;
   if (listed !== false) return found;
-  return `${found} **BattleMetrics does not list it among the ban lists the CBL organisation can see**, so its new bans are saved, but none are removed while BattleMetrics does not list it.`;
+  const unlisted = style.bold(
+    'BattleMetrics does not list it among the ban lists the CBL organisation can see'
+  );
+  return `${found} ${unlisted}, so its new bans are saved, but none are removed while BattleMetrics does not list it.`;
 }
 
 // BattleMetrics' list of the ban lists the CBL organisation can see, its own and those it

@@ -1,9 +1,9 @@
+import { pauseState, UserError } from 'scbl-lib/admin';
 import { readPausedBanLists } from 'scbl-lib/db/ban-list-suspensions';
-import { Ban, BanList, Organisation } from 'scbl-lib/db/models';
+import { BanList, Organisation } from 'scbl-lib/db/models';
 import { Op } from 'scbl-lib/db/sequelize';
 
-import { pauseState, truncate } from './format.js';
-import UserError from './user-error.js';
+import { truncate } from './format.js';
 
 // Discord shows at most 25 autocomplete suggestions.
 const MAX_SUGGESTIONS = 25;
@@ -92,13 +92,4 @@ export async function findBanList(value) {
 
   if (!banList) throw new UserError('Could not find that ban list. Pick one from the suggestions.');
   return banList;
-}
-
-// Count the bans on each of the ban lists, keyed by ban list ID.
-export async function countBans(banLists) {
-  const counts = await Ban.count({
-    where: { banList: banLists.map((banList) => banList.id) },
-    group: ['banList']
-  });
-  return Object.fromEntries(counts.map(({ banList, count }) => [banList, count]));
 }

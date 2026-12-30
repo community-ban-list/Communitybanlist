@@ -1,11 +1,24 @@
 import { SlashCommandBuilder } from 'discord.js';
 
-import { sequelize } from 'scbl-lib/db';
-import { BanList, Organisation } from 'scbl-lib/db/models';
-import { Op } from 'scbl-lib/db/sequelize';
-
 import {
   applyChanges,
+  checkOrganisationName,
+  countBans,
+  createOrganisation,
+  deleteBanLists,
+  describeBanListDeletion,
+  describeOrganisation,
+  formatBanListType,
+  parseDiscordLink,
+  plural,
+  quote,
+  readPaused,
+  readQueueSkips,
+  summariseBanListDeletion
+} from 'scbl-lib/admin';
+import { BanList, Organisation } from 'scbl-lib/db/models';
+
+import {
   audit,
   banListSourceOption,
   banListTypeOption,
@@ -13,23 +26,13 @@ import {
   checkBanListSourceOption,
   checkBanListSourceUnused,
   confirm,
-  countBans,
-  deleteBanLists,
-  describeBanListDeletion,
-  describeOrganisation,
   findOrganisation,
-  formatBanListType,
   organisationEmbed,
   organisationOption,
   paginate,
   parseBanListSource,
-  plural,
-  quote,
-  readPaused,
-  readQueueSkips,
   skipCheckOption,
   suggestOrganisations,
-  summariseBanListDeletion,
   UserError
 } from '../utils/index.js';
 
@@ -93,28 +96,6 @@ const data = new SlashCommandBuilder()
     subcommand.setName('list').setDescription('List the partner organisations.')
   );
 
-// Parse the Discord link option: undefined if it was not given, or null to remove the link.
-function parseDiscordLink(value) {
-  if (value === null) return undefined;
-
-  const link = value.trim();
-  if (link.toLowerCase() === 'none') return null;
-
-  const url = /^https?:\/\//i.test(link) ? link : `https://${link}`;
-  if (!URL.canParse(url) || !new URL(url).hostname.includes('.'))
-    throw new UserError(`"${link}" is not a valid link.`);
-  return url;
-}
-
-async function checkName(name, organisation = null) {
-  if (!name) throw new UserError('The name cannot be blank.');
-
-  const where = { name };
-  if (organisation) where.id = { [Op.ne]: organisation.id };
-  if (await Organisation.findOne({ where }))
-    throw new UserError(`There is already an organisation called "${name}".`);
-}
-
 async function getBanLists(organisation) {
   return BanList.findAll({ where: { organisation: organisation.id }, order: [['name', 'ASC']] });
 }
@@ -132,22 +113,15 @@ async function add(interaction) {
   const type = interaction.options.getString('type', true);
   const source = parseBanListSource(type, interaction.options.getString('source', true));
 
-  await checkName(name);
+  await checkOrganisationName(name);
   if (!banListName) throw new UserError('The ban list name cannot be blank.');
   await checkBanListSourceUnused(type, source);
   const check = await checkBanListSourceOption(interaction, type, source);
 
-  // Create both or neither, so an organisation is never added without its ban list.
-  const { organisation, banList } = await sequelize.transaction(async (transaction) => {
-    const newOrganisation = await Organisation.create(
-      { name, discord: discord || null },
-      { transaction }
-    );
-    const newBanList = await BanList.create(
-      { name: banListName, type, source, organisation: newOrganisation.id },
-      { transaction }
-    );
-    return { organisation: newOrganisation, banList: newBanList };
+  const { organisation, banList } = await createOrganisation({
+    name,
+    discord,
+    banList: { name: banListName, type, source }
   });
 
   const description = describeOrganisation(organisation);
@@ -166,7 +140,7 @@ async function update(interaction) {
   const organisation = await findOrganisation(interaction.options.getString('organisation', true));
   const name = interaction.options.getString('name')?.trim();
   const discord = parseDiscordLink(interaction.options.getString('discord'));
-  if (name !== undefined) await checkName(name, organisation);
+  if (name !== undefined) await checkOrganisationName(name, organisation);
 
   const description = describeOrganisation(organisation);
   const changes = applyChanges(organisation, { name, discord });

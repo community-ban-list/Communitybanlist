@@ -6,13 +6,15 @@ import * as discord from 'discord.js';
 
 import { readLimits } from '../../scbl-lib/export-list-limits.js';
 import * as playerIDs from '../../scbl-lib/player-ids.js';
+import loadAdmin from '../../scbl-lib/test/helpers/load-admin.js';
 import * as scblUtils from '../../scbl-lib/utils/index.js';
 
 // /exportbanlist remove_outside_limits with the real ExportBanList, whose checkLimits finds the
 // lists outside today's limits for the preview, and checks each again just before it is removed.
 // The database is a stand-in, whose export bans stay as the importer last left them, as nothing
 // else changes them, and so is its count of the players a list's settings and configs give now
-// (countMembers). The bot's own files are the real ones, and its package imports are stand-ins.
+// (countMembers). The bot's own files and scbl-lib's admin operations are the real ones, and their
+// other package imports are stand-ins.
 
 const { limits: LIMITS } = readLimits({});
 
@@ -208,6 +210,7 @@ const stubs = {
     }
   }
 };
+const admin = await loadAdmin(stubs);
 const loaded = new Map();
 function moduleAt(url) {
   if (!loaded.has(url))
@@ -222,6 +225,7 @@ function moduleAt(url) {
 function linker(specifier, referencingModule) {
   if (specifier.startsWith('.'))
     return moduleAt(new URL(specifier, referencingModule.identifier).href);
+  if (specifier === 'scbl-lib/admin') return admin;
   const exports = stubs[specifier];
   assert.ok(exports, `Unexpected dependency: ${specifier}`);
   return new vm.SyntheticModule(Object.keys(exports), function () {

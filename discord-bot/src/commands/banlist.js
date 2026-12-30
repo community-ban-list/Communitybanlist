@@ -1,6 +1,23 @@
 import { SlashCommandBuilder } from 'discord.js';
 
-import { isRunLockHeld, sequelize } from 'scbl-lib/db';
+import {
+  applyChanges,
+  changeBanList,
+  checkBanListName,
+  deleteBanLists,
+  describeBanList,
+  describeBanListDeletion,
+  formatBanListType,
+  NO_TABLES,
+  pauseState,
+  plural,
+  quote,
+  readPause,
+  readQueueSkips,
+  readStatus,
+  summariseBanListBans,
+  summariseBanListDeletion
+} from 'scbl-lib/admin';
 import {
   isMissingTable,
   MAX_REASON_LENGTH,
@@ -8,46 +25,29 @@ import {
   suspendBanList
 } from 'scbl-lib/db/ban-list-suspensions';
 import { BanList, Organisation } from 'scbl-lib/db/models';
-import { Op } from 'scbl-lib/db/sequelize';
 
 import {
-  applyChanges,
   audit,
   banListEmbed,
   banListOption,
   banListStatusEmbed,
   banListSourceOption,
   banListTypeOption,
-  bold,
   checkBanListSourceOption,
   checkBanListSourceUnused,
   confirm,
-  deleteBanLists,
-  deleteBansOfBanLists,
-  describeBanList,
-  describeBanListDeletion,
   findBanList,
   findOrganisation,
   describePause,
   describeSourceChange,
   formatBanListName,
-  formatBanListType,
-  markSourceChanged,
-  NO_TABLES,
   organisationOption,
   paginate,
   parseBanListSource,
-  pauseState,
-  plural,
-  quote,
-  readPause,
-  readQueueSkips,
-  readStatus,
   skipCheckOption,
+  STYLE,
   suggestBanLists,
   suggestOrganisations,
-  summariseBanListBans,
-  summariseBanListDeletion,
   summariseImport,
   UserError
 } from '../utils/index.js';
@@ -135,23 +135,13 @@ function settles(steamUsers, from = 'the next ban importer cycle') {
   return `Export bans follow from ${from}, and players' reputation points within ${plural(cycles, 'cycle')} of it.`;
 }
 
-// Ban lists are shown by name next to their organisation, so names must be unique within one.
-async function checkName(name, organisation, banList = null) {
-  if (!name) throw new UserError('The name cannot be blank.');
-
-  const where = { name, organisation: organisation.id };
-  if (banList) where.id = { [Op.ne]: banList.id };
-  if (await BanList.findOne({ where }))
-    throw new UserError(`${bold(organisation.name)} already has a ban list called "${name}".`);
-}
-
 async function add(interaction) {
   const organisation = await findOrganisation(interaction.options.getString('organisation', true));
   const name = interaction.options.getString('name', true).trim();
   const type = interaction.options.getString('type', true);
   const source = parseBanListSource(type, interaction.options.getString('source', true));
 
-  await checkName(name, organisation);
+  await checkBanListName(name, organisation, { style: STYLE });
   await checkBanListSourceUnused(type, source);
   const check = await checkBanListSourceOption(interaction, type, source);
 
@@ -172,7 +162,7 @@ async function update(interaction) {
   const name = interaction.options.getString('name')?.trim();
   const typeInput = interaction.options.getString('type');
   const sourceInput = interaction.options.getString('source');
-  if (name !== undefined) await checkName(name, organisation, banList);
+  if (name !== undefined) await checkBanListName(name, organisation, { banList, style: STYLE });
 
   // Only validate the source when it is being changed, so lists can always be renamed.
   let type, source, check;
@@ -194,11 +184,8 @@ async function update(interaction) {
 
   // The list's bans came from its old source, so a new type or source deletes them, and the new
   // source's bans are imported on the next ban importer run, or once the list is resumed, if it is
-  // suspended. The importer would replace them itself, as it does for a source changed by hand, but
-  // a list of 10 or more bans would keep them counting until a read confirmed them gone, at least
-  // 10 minutes after its first read of the new source, so deleting them here makes them stop
-  // counting at once. The question gives what the check found of the new source, as it may warn of
-  // something the admin would rather not delete the bans for.
+  // suspended (see changeBanList). The question gives what the check found of the new source, as it
+  // may warn of something the admin would rather not delete the bans for.
   let deletion = null;
   let paused = null;
   if (check !== undefined) {
@@ -217,30 +204,18 @@ async function update(interaction) {
       );
       if (!confirmed) return;
     }
-
-    // A ban importer run may be importing the list from its old source, and would save that
-    // source's bans again after they are deleted, so the change is refused while a run is under
-    // way. This is checked once the change is confirmed, just before it is saved: a run that
-    // starts after that reads the new source.
-    if (await isRunLockHeld())
-      throw new UserError(
-        'The ban importer is running, so nothing was changed. Change the type or source again once the run has finished; renaming still works meanwhile.'
-      );
   }
 
-  // A paused list's bans count for nothing, so its players are not queued once the importer has
-  // settled them (see readQueueSkips), as read once the change is confirmed. A new type or source
-  // also marks the list's row of the importer's, so the importer reads the new source in full
-  // afresh, also when it had no bans to delete, e.g. as the source is changed back before the
-  // importer read the one it was changed to (see markSourceChanged). A rename alone leaves the
-  // list's updatedAt as it was, as /banlist status takes that for when its type or source was last
-  // changed (see readStatus).
-  const skips = deletion ? await readQueueSkips([banList.id]) : [];
-  await sequelize.transaction(async (transaction) => {
-    if (deletion) await deleteBansOfBanLists([banList.id], transaction, { paused: skips });
-    await banList.save({ transaction, silent: check === undefined });
-    if (check !== undefined) await markSourceChanged(banList.id, transaction);
+  // A new type or source is refused while a ban importer run is under way, which is checked once the
+  // change is confirmed, just before it is saved.
+  const { outcome } = await changeBanList(banList, {
+    newSource: check !== undefined,
+    deleteBans: deletion !== null
   });
+  if (outcome === 'importer_running')
+    throw new UserError(
+      'The ban importer is running, so nothing was changed. Change the type or source again once the run has finished; renaming still works meanwhile.'
+    );
   const deleted = deletion ? `, deleting ${deletion}` : '';
   audit(interaction, `updated ${description}: ${changes.join(', ')}${deleted}.`);
 

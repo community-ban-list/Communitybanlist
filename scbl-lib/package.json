@@ -4,6 +4,7 @@
   "description": "Shared classes, functions, utils, etc.",
   "type": "module",
   "exports": {
+    "./admin": "./admin/index.js",
     "./apis": "./apis/index.js",
     "./config": "./config.js",
     "./db": "./db/index.js",
