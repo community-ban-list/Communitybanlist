@@ -11,7 +11,7 @@ import { fileURLToPath } from 'url';
 // score alike, against findMembers, which works out each list alone, and runs
 // scripts/compare-export-membership.js on the rows worked out by hand.
 //
-// It needs an empty MySQL 8.0 database, given in TEST_DATABASE_URI as
+// It needs an empty MySQL 8.4 database, given in TEST_DATABASE_URI as
 // mysql://<user>:<password>@<host>:3306/<database>, which the pull request checks start for it. It
 // makes the tables there, and drops them when it ends. It refuses a database that already has
 // tables, so it can never change one that holds anything. Without TEST_DATABASE_URI it does nothing
