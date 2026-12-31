@@ -81,7 +81,7 @@ jobs:
         run: node scripts/run-tests.mjs
 
   # Runs the statements that decide who is on an export ban list, and the importer's recalculation of
-  # the lists, on a real MySQL 8.0, as production runs, which the Test job cannot: its tests of them
+  # the lists, on a real MySQL 8.4, as production runs, which the Test job cannot: its tests of them
   # have no database, so they check only what is sent. Each test seeds made-up rows in an empty
   # database, in a throwaway MySQL container that ends with the job, and drops its tables when it
   # ends. One checks the players each statement finds (see scbl-lib/test/export-membership-mysql.js),
@@ -89,14 +89,14 @@ jobs:
   # ban-importer/test/export-recalculation-mysql.js). They need no secrets, so they run for a fork's
   # pull request too, and always on GitHub's own runners, never on dal-1, which has Docker access to
   # the host. The image is pinned by digest, like the actions; Dependabot does not update it, so bump
-  # it by hand.
+  # it by hand, to the version production runs.
   export-membership-sql:
     name: Export membership SQL
     runs-on: ubuntu-latest
     timeout-minutes: 10
     services:
       mysql:
-        image: mysql:8.0.46@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b
+        image: mysql:8.4.13@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
         env:
           MYSQL_RANDOM_ROOT_PASSWORD: 'yes'
           MYSQL_DATABASE: cbl_test

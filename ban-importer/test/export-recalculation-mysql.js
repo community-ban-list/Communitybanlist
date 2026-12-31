@@ -9,7 +9,7 @@ import assert from 'assert';
 // bot do, and checks after each run of incremental mode that every list holds exactly the players
 // findMembers finds.
 //
-// It needs an empty MySQL 8.0 database, given in TEST_DATABASE_URI, and TEST_DATABASE_REQUIRED makes
+// It needs an empty MySQL 8.4 database, given in TEST_DATABASE_URI, and TEST_DATABASE_REQUIRED makes
 // it fail without one, as for scbl-lib/test/export-membership-mysql.js, which says more. It makes
 // the tables there, drops them when it ends, and refuses a database that already has any. Without
 // TEST_DATABASE_URI it does nothing and passes.
